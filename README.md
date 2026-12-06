@@ -718,7 +718,7 @@ It merges only when **both** hold:
 - **review.md passed verification.** The review phase ran, cited code, and left
   no unresolved BLOCKER or MAJOR finding. `verify.sh` decides, not the phase.
 - **Every check on the PR finished green.** Pending past
-  `SPEC_ROADMAP_CHECKS_TIMEOUT` (default 1 hour) is not green, and **a PR with no
+  `SPEC_ROADMAP_CHECKS_TIMEOUT` (default 2 hours) is not green, and **a PR with no
   checks at all is not green either**: "CI passed" cannot be established, so it
   stops rather than assume.
 
@@ -872,6 +872,20 @@ Two guards matter more than the saving:
   progress becomes an unbounded spend loop — worse than the truncation it
   replaces, because it is silent and bills per turn. `max_passes` (12) only bounds
   slow-but-real progress.
+- **Unless it is waiting on CI, which the runner waits on itself.** When the pass
+  ticked nothing but the branch's open pull request carries exactly the commit it
+  pushed, the runner polls the PR's checks with no model running. Green: it writes
+  `.pipeline/ci-report.md` and runs one more pass, which can tick the CI task on
+  the strength of it. Red: it fetches the failed jobs' logs and writes the same
+  file as a digest (failure lines grouped by file and by error), and the next
+  pass is pointed at it. It stops for a human when the same failures come back,
+  when the failure count has not fallen for two rounds, when nothing new was
+  pushed, after `max_ci_rounds` (6), when the PR conflicts with its base (GitHub
+  then runs no PR checks), or when checks had already finished before the pass
+  did. It recognises pytest, jest/vitest, tsc, go and cargo failure lines; an
+  executable `.specify/ci-digest` (stripped log on stdin, one failure per line
+  out) replaces that. `SPEC_RUN_CI_WAIT=0`, or `"ci_wait": false` on the phase,
+  turns it off. Every pass is also told not to poll CI itself.
 - **An absent `tasks.md` runs once; it does not skip.** Chunking needs an artifact
   to measure against, and treating "no task list" as "no work to do" would
   silently skip implementation altogether.
@@ -1435,7 +1449,7 @@ reports success over a directory the rest of the pipeline cannot find.
 ## Tests
 
 ```bash
-./tests/run.sh          # shellcheck + 791 fixture assertions
+./tests/run.sh          # shellcheck + 821 fixture assertions
 ```
 
 **The suite is hermetic.** A stub runner shadows the real `claude` for the whole
@@ -1603,7 +1617,7 @@ the one thing it exists to measure.
 ## Tests, and what they cost to run
 
 ```bash
-./tests/run.sh          # shellcheck + 791 assertions, ~3.5 minutes
+./tests/run.sh          # shellcheck + 821 assertions, ~3.5 minutes
 ```
 
 Hermetic: a stub runner shadows the real `claude` for the whole run, so nothing

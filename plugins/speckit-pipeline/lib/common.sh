@@ -680,7 +680,10 @@ startup_contributors() { # startup_contributors <repo_root> <stdout_text>
   fi
   # The init event is the session's own account of what it loaded. Present only
   # on a streamed run; absent, the line is simply not printed.
-  line=$(printf '%s\n' "${2:-}" | grep -m1 '"subtype":"init"' 2>/dev/null \
+  # A here-string, not `printf | grep -m1`: grep exits at its first match, and
+  # printf, still writing a long stream, then printed "write error: Broken pipe"
+  # into the run log (field report on 0.6.1, lines 685 and 692).
+  line=$(grep -m1 '"subtype":"init"' <<<"${2:-}" 2>/dev/null \
          | jq -R -r 'fromjson? | select(.type == "system")
              | "plugins \(.plugins // [] | length) · skills \(.skills // [] | length) · tools \(.tools // [] | length) · MCP servers \(.mcp_servers // [] | length)"' 2>/dev/null) || true
   [ -n "$line" ] && printf '    %s\n' "$line"
@@ -688,7 +691,7 @@ startup_contributors() { # startup_contributors <repo_root> <stdout_text>
   # lives outside the repo, so nothing in the tree hints at it. Only the init
   # event says where it is.
   local mem
-  mem=$(printf '%s\n' "${2:-}" | grep -m1 '"subtype":"init"' 2>/dev/null \
+  mem=$(grep -m1 '"subtype":"init"' <<<"${2:-}" 2>/dev/null \
         | jq -R -r 'fromjson? | .memory_paths.auto // empty' 2>/dev/null) || true
   if [ -n "$mem" ] && [ -f "${mem%/}/MEMORY.md" ]; then
     n=$(wc -c < "${mem%/}/MEMORY.md" | tr -d ' ')

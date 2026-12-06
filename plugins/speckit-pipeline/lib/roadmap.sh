@@ -419,9 +419,7 @@ EOF
 # Timings are overridable for the test suite; the defaults are for real CI.
 AUTO_MERGE_WHY=""
 AUTO_MERGE_PR=""
-: "${SPEC_ROADMAP_CHECKS_POLL:=30}"      # seconds between looks at the checks
-: "${SPEC_ROADMAP_CHECKS_GRACE:=180}"    # how long "no checks yet" may last
-: "${SPEC_ROADMAP_CHECKS_TIMEOUT:=3600}" # how long checks may stay pending
+# The timings (SPEC_ROADMAP_CHECKS_POLL, _GRACE, _TIMEOUT) live in lib/ci.sh.
 
 _am_decline() { AUTO_MERGE_WHY="$1"; return 2; }
 
@@ -591,43 +589,16 @@ Merged automatically once every check is green (\`--no-auto-merge\` turns this o
   AUTO_MERGE_PR="$n"
   say "    waiting for the checks on #$n"
 
-  # 6. CI. Polled rather than `--watch`ed so "no checks at all" and "checks not
-  #    registered yet" can be told apart: a fresh push often has none for a
-  #    minute, and a repo without CI has none forever.
-  local waited=0 checks pending failed total mstate
-  while :; do
-    # Conflicts first, on every poll (#19). GitHub runs no pull_request
-    # workflows on a PR that conflicts with its base, so a conflicted PR has no
-    # checks, and that was reported as "no CI checks, so CI green cannot be
-    # established". The fix is to merge the base in, which that message never
-    # said. Mergeability is computed in the background and reads UNKNOWN at
-    # first, hence every poll. An unreadable answer is not evidence either way.
-    mstate=$(cd "$repo" && gh pr view "$n" --json mergeable,mergeStateStatus \
-               --jq '.mergeable + " " + .mergeStateStatus' 2>/dev/null) || mstate=""
-    case "$mstate" in
-      CONFLICTING*|*DIRTY)
-        _am_decline "pull request #$n conflicts with $base_branch: merge $base_branch into $branch, resolve the conflicts, push, and re-run"
-        return 2;;
-    esac
-    checks=$(cd "$repo" && gh pr checks "$n" --json name,bucket 2>/dev/null) || true
-    total=$(jq -r 'length' <<<"${checks:-[]}" 2>/dev/null) || total=0
-    if [ "${total:-0}" -eq 0 ]; then
-      if [ "$waited" -ge "$SPEC_ROADMAP_CHECKS_GRACE" ]; then
-        _am_decline "pull request #$n has no CI checks, so CI green cannot be established"; return 2
-      fi
-    else
-      failed=$(jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")' <<<"$checks")
-      [ -z "$failed" ] || { _am_decline "checks failed on pull request #$n: $failed"; return 2; }
-      pending=$(jq -r '[.[] | select(.bucket == "pending")] | length' <<<"$checks")
-      [ "${pending:-0}" -eq 0 ] && break
-      if [ "$waited" -ge "$SPEC_ROADMAP_CHECKS_TIMEOUT" ]; then
-        _am_decline "checks on pull request #$n were still pending after ${waited}s"; return 2
-      fi
-    fi
-    sleep "$SPEC_ROADMAP_CHECKS_POLL"
-    waited=$((waited + SPEC_ROADMAP_CHECKS_POLL))
-  done
-  say "    all $total check(s) green"
+  # 6. CI, through the same waiter implement uses between passes (lib/ci.sh), so
+  #    the two cannot disagree about what green means.
+  ci_await_checks "$repo" "$n" || case "$CI_RESULT" in
+    conflict) _am_decline "pull request #$n conflicts with $base_branch: merge $base_branch into $branch, resolve the conflicts, push, and re-run"; return 2;;
+    none)     _am_decline "pull request #$n has no CI checks, so CI green cannot be established"; return 2;;
+    red)      _am_decline "checks failed on pull request #$n: $CI_FAILED"; return 2;;
+    timeout)  _am_decline "checks on pull request #$n were still pending after ${CI_WAITED}s"; return 2;;
+    *)        _am_decline "checks on pull request #$n could not be read ($CI_RESULT)"; return 2;;
+  esac
+  say "    all $CI_TOTAL check(s) green"
 
   # 7. Merge. No --admin, no --delete-branch: protection rules still apply, and
   #    the branch is left for anyone who wants to read it later.

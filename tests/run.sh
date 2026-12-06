@@ -94,6 +94,8 @@ mkbare() { # mkbare <path> <branch>
 . "$PKG/lib/verify.sh"
 # shellcheck source=../plugins/speckit-pipeline/lib/roadmap.sh
 . "$PKG/lib/roadmap.sh"
+# shellcheck source=../plugins/speckit-pipeline/lib/ci.sh
+. "$PKG/lib/ci.sh"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/speckit-pipeline-tests.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
@@ -123,7 +125,7 @@ if command -v shellcheck >/dev/null 2>&1; then
   t_note "shellcheck $out"
   files=("$SPEC_RUN" "$SPEC_BOOTSTRAP" "$PKG/bin/spec-status" "$PKG/bin/spec-roadmap" "$PKG/bin/spec-upgrade"
          "$PKG/bin/spec-reap" "$PKG/bin/spec-dashboard" "$ROOT/bin/spec-dashboard" "$ROOT/install.sh" "$ROOT/dashboard.sh"
-         "$PKG/lib/common.sh" "$PKG/lib/verify.sh" "$PKG/lib/roadmap.sh"
+         "$PKG/lib/common.sh" "$PKG/lib/verify.sh" "$PKG/lib/roadmap.sh" "$PKG/lib/ci.sh"
          "$ROOT/bin/spec-run" "$ROOT/bin/spec-bootstrap" "$ROOT/bin/spec-status"
          "$ROOT/bin/spec-roadmap" "$ROOT/bin/spec-upgrade" "$ROOT/bin/spec-reap"
          "$ROOT/tests/run.sh")
@@ -4059,9 +4061,24 @@ case "$1 $2" in
     [ -n "$draft" ] && touch "$S/draft.$n"
     echo "https://github.com/o/r/pull/$n";;
   "pr checks")
+    # A CI run a fake phase "triggered" by pushing wins over the test's default.
+    if [ -f "$S/checks.json" ]; then cat "$S/checks.json"; exit 0; fi
     cat "${GH_FAKE_CHECKS:-/dev/null}" 2>/dev/null || echo '[]';;
   "pr view")
     case "$*" in *isDraft*) [ -f "$S/draft.$3" ] && echo true || echo false; exit 0;; esac
+    # The head commit, read from the bare remote so it is what was really pushed.
+    # With no number, the current branch's PR, as `gh pr view` does.
+    case "$*" in *headRefOid*)
+      case "$3" in
+        [0-9]*) b=$(cat "$S/branch.$3" 2>/dev/null) || exit 1
+                git -C "$GH_FAKE_REMOTE" rev-parse -q --verify "refs/heads/$b" 2>/dev/null || exit 1;;
+        *)      b=$(git branch --show-current); [ -f "$S/pr.$b" ] || exit 1; n=$(cat "$S/pr.$b")
+                [ -f "$S/merged.$n" ] && exit 0
+                sha=$(git -C "$GH_FAKE_REMOTE" rev-parse -q --verify "refs/heads/$b" 2>/dev/null) || exit 1
+                printf '%s\t%s\n' "$n" "$sha";;
+      esac
+      exit 0;;
+    esac
     # Mergeability, only when a test sets it; otherwise unreadable, as on a
     # gh too old for the fields.
     [ -n "${GH_FAKE_MERGEABLE:-}" ] && { echo "$GH_FAKE_MERGEABLE"; exit 0; }
@@ -4070,6 +4087,7 @@ case "$1 $2" in
     # Branch rules, only when a test supplies them; otherwise the call fails,
     # which is what a repository with no readable rulesets looks like.
     case "$2" in */rules/branches/*) [ -n "${GH_FAKE_RULES:-}" ] && { cat "$GH_FAKE_RULES"; exit 0; };; esac
+    case "$2" in */actions/jobs/*/logs) j=${2%/logs}; j=${j##*/}; cat "$S/log.$j" 2>/dev/null && exit 0;; esac
     exit 1;;
   "pr ready")
     rm -f "$S/draft.$3"; echo "$3" >> "$S/readied";;
@@ -4300,6 +4318,132 @@ printf 'z2\n' > "$AP/edit.txt"; mkdir -p "$AP/app/api/items/[id]"; printf 'n\n' 
 assert_eq "$(_am_addable_paths "$AP" "$(_am_changed_paths "$AP")" | tr '\n' ' ')" \
   "app/api/items/[id]/route.ts edit.txt " \
   "staged deletions are left to the index; bracketed and edited paths are still added"
+
+# ------------------------------------------------- implement: waits on CI -----
+# A pass that pushed and could not tick "CI green" because CI had not finished
+# used to stop as "needs a human" (exit 2), and a supervising agent did the
+# waiting, the log-reading and the resuming by hand. The runner now does it with
+# no model running. The fake phase below pushes to the fixture's bare remote and
+# "triggers" CI by choosing what the fake gh's checks will read; CI's verdict is
+# then given to the next pass in .pipeline/ci-report.md.
+printf '\nimplement: waits on CI\n'
+cat > "$FAKE/claude-ci" <<'FAKEEOF'
+#!/usr/bin/env bash
+for a in "$@"; do [ "$a" = "--help" ] && exit 0; done
+S="${GH_FAKE_STATE:?}"
+k=$(( $(cat "$S/pass" 2>/dev/null || echo 0) + 1 )); echo "$k" > "$S/pass"
+printf '%s' "$*" > "$S/prompt.$k"
+fd="$(pwd)/specs/001-ci"; f="$fd/tasks.md"; rep="$fd/.pipeline/ci-report.md"
+[ -f "$rep" ] && cp "$rep" "$S/report.$k"
+if [ -f "$rep" ] && head -1 "$rep" | grep -q green; then
+  sed 's/^- \[ \] T001/- [x] T001/' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+else
+  step=$(sed -n "${k}p" "$S/scenario")
+  echo "$k" >> work.txt; git add work.txt; git commit -qm "pass $k"
+  if [ "$step" != nopush ]; then
+    git push -q origin HEAD 2>/dev/null
+    b=$(git branch --show-current); [ -f "$S/pr.$b" ] || gh pr create --draft --fill --head "$b" >/dev/null
+    cp "$S/checks.$step" "$S/checks.json"
+  fi
+fi
+echo '{"total_cost_usd":0.02,"num_turns":3,"duration_ms":5,"result":"STATUS: ok"}'
+FAKEEOF
+chmod +x "$FAKE/claude-ci"
+
+ci_fixture() { # ci_fixture <name> <scenario steps...>  -> sets AM, CIS (gh state)
+  am_fixture "$1"; shift
+  CIS="$GH_FAKE_STATE"
+  git -C "$AM" checkout -q -b 001-ci
+  mkdir -p "$AM/specs/001-ci"
+  { printf '# Spec\n'; pad_c; } > "$AM/specs/001-ci/spec.md"
+  { printf '# Plan\n'; pad_c; } > "$AM/specs/001-ci/plan.md"
+  { printf '# Tasks\n'; pad_c; printf -- '- [ ] T001 CI is green on the pull request\n'; } > "$AM/specs/001-ci/tasks.md"
+  printf '.pipeline/\n' > "$AM/specs/001-ci/.gitignore"
+  git -C "$AM" add -A >/dev/null 2>&1; git -C "$AM" commit -qm "feature docs"
+  printf '%s\n' "$@" > "$CIS/scenario"
+  # A failing run whose pytest summary names three failures; one with one left;
+  # one whose ONLY failure is a check that is not a GitHub Actions job.
+  printf '[{"name":"tests","bucket":"fail","link":"https://github.com/o/r/actions/runs/1/job/101"},{"name":"lint","bucket":"pass"}]\n' > "$CIS/checks.red3"
+  printf '[{"name":"tests","bucket":"fail","link":"https://github.com/o/r/actions/runs/2/job/102"},{"name":"lint","bucket":"pass"}]\n' > "$CIS/checks.red1"
+  printf '[{"name":"tests","bucket":"pass"},{"name":"lint","bucket":"skipping"}]\n' > "$CIS/checks.green"
+  printf '[{"name":"tests","bucket":"pass","completedAt":"2000-01-01T00:00:00Z"}]\n' > "$CIS/checks.oldgreen"
+  { printf '\xEF\xBB\xBF2026-12-05T13:01:32.8756631Z Current runner version\n'
+    printf '2026-12-05T13:01:33.1Z     print(f"{n} failed or errored)")\n'
+    printf '2026-12-05T13:58:54.3Z =========================== short test summary info ============================\n'
+    printf '2026-12-05T13:58:54.4Z FAILED tests/test_a.py::test_one - AssertionError: assert 1 == 2\n'
+    printf '2026-12-05T13:58:54.4Z FAILED tests/test_a.py::test_two[x - y] - AssertionError: assert 1 == 2\n'
+    printf '2026-12-05T13:58:54.5Z ERROR tests/test_b.py::test_three - KeyError: k\n'
+    printf '2026-12-05T13:59:00.0Z ##[error]Process completed with exit code 1.\n'; } > "$CIS/log.101"
+  { printf '2026-12-05T14:58:54.4Z FAILED tests/test_a.py::test_one - AssertionError: assert 1 == 2\n'; } > "$CIS/log.102"
+}
+ci_run() { SPEC_RUN_CLAUDE_BIN=claude-ci "$SPEC_RUN" --repo "$AM" --feature-dir "$AM/specs/001-ci" --only implement 2>&1; }
+
+# --- red, fewer red, green: the loop runs to the end with no human
+ci_fixture ci-converge red3 red1 green
+out=$(ci_run); rc=$?
+# Mutation: return 3 from _ci_after_stall, and this is the old stall (rc 2).
+assert_eq "$rc" "0" "a pass waiting on CI is resumed by the runner, not handed to a human"
+assert_contains "$out" "no model running" "the runner waits on the checks itself"
+assert_contains "$out" "3 failure(s) in tests" "a red run is counted from its failure lines"
+assert_contains "$out" "(last round: 3)" "and compared with the round before"
+assert_contains "$out" "CI green on #7" "until the checks pass"
+assert_contains "$out" "task list clear after 4 pass" "and the pass after green ticks the CI task"
+assert_contains "$(cat "$CIS/prompt.1")" "DO NOT WAIT FOR CI" "every implement pass is told not to poll CI itself"
+assert_contains "$(cat "$CIS/prompt.2")" "LAST CI REPORT" "the pass after a red run is pointed at the report"
+assert_contains "$(cat "$CIS/prompt.2")" "red on pull request #7" "with its verdict stated in the prompt"
+D=$(cat "$CIS/report.2")
+assert_contains "$D" "failures:     3" "the digest counts FAILED/ERROR lines, not pytest's echoed summary source"
+assert_contains "$D" "2 tests/test_a.py" "and groups them by file"
+assert_contains "$D" "AssertionError: assert 1 == 2" "and by error, past a bracketed node id holding ' - '"
+assert_not_contains "$D" "2026-12-05T" "with GitHub's timestamps stripped"
+assert_not_contains "$D" "Process completed with exit code" "and without the generic exit-code annotation"
+assert_contains "$(cat "$CIS/report.4")" "CI report — green" "the green report is what the last pass ticked on"
+
+# --- the same failures twice: not converging, so a human looks
+ci_fixture ci-same red3 red3
+out=$(ci_run); rc=$?
+assert_eq "$rc" "2" "the same failure set coming back stops for a human"
+assert_contains "$out" "same failures came back" "and says so"
+assert_not_contains "$out" "pass 3/" "after two rounds, not more"
+
+# --- a pass that did not push: CI has not seen its work, so it is the ordinary stall
+ci_fixture ci-nopush red3 nopush
+git -C "$AM" push -q origin 001-ci 2>/dev/null; (cd "$AM" && gh pr create --head 001-ci >/dev/null)
+printf 'nopush\n' > "$CIS/scenario"
+out=$(ci_run); rc=$?
+assert_eq "$rc" "2" "a pass whose work is not on the pull request is not waited on"
+assert_contains "$out" "was not pushed" "and the stall says the push is missing"
+assert_not_contains "$out" "no model running" "without waiting on CI that cannot describe it"
+
+# --- conflicted: GitHub runs no PR checks, so the pushes are untested
+ci_fixture ci-conflict red3
+out=$(GH_FAKE_MERGEABLE="CONFLICTING DIRTY" ci_run); rc=$?
+assert_eq "$rc" "2" "a pull request that conflicts with its base stops for a human"
+assert_contains "$out" "conflicts with its base" "naming the conflict, not missing CI"
+
+# --- CI already finished before the pass did: nothing to wait for
+ci_fixture ci-oldgreen oldgreen
+out=$(ci_run); rc=$?
+assert_eq "$rc" "2" "checks already green before the pass ended are not a reason to run another pass"
+assert_contains "$out" "already green" "and the stall says CI is not what it waits on"
+assert_not_contains "$out" "pass 2/" "so no pass is spent on it"
+
+# --- switched off
+ci_fixture ci-off red3
+out=$(SPEC_RUN_CI_WAIT=0 ci_run); rc=$?
+assert_eq "$rc" "2" "SPEC_RUN_CI_WAIT=0 keeps the old stall"
+assert_not_contains "$out" "no model running" "and never waits on CI"
+git -C "$AM" checkout -q main 2>/dev/null
+
+# --- the extractor's other shapes, and the per-repo hook
+_x=$(printf '%s\n' ' FAIL  src/a.test.ts > suite > works' 'src/b.ts(3,7): error TS2322: Type x' \
+       '--- FAIL: TestThing (0.00s)' 'test parse::nested ... FAILED' 'ERROR: pip could not install' | _ci_failure_lines | wc -l | tr -d ' ')
+assert_eq "$_x" "4" "vitest, tsc, go and cargo failure lines are recognised; a tool's ERROR: chatter is not"
+ci_fixture ci-hook red3 green
+printf '#!/bin/sh\ngrep -c FAILED >/dev/null; echo "custom: one thing broke"\n' > "$AM/.specify/ci-digest"; chmod +x "$AM/.specify/ci-digest"
+out=$(ci_run); rc=$?
+assert_contains "$(cat "$CIS/report.2")" "custom: one thing broke" "an executable .specify/ci-digest replaces the extractor"
+git -C "$AM" checkout -q main 2>/dev/null
 unset GH_FAKE_STATE GH_FAKE_REMOTE SPEC_ROADMAP_CHECKS_POLL SPEC_ROADMAP_CHECKS_GRACE SPEC_ROADMAP_CHECKS_TIMEOUT
 
 printf '\nroadmap spend\n'

@@ -23,6 +23,8 @@ export SPECKIT_PIPELINE_ROOT
 . "$SPECKIT_PIPELINE_ROOT/lib/common.sh"
 # shellcheck source=../lib/roadmap.sh
 . "$SPECKIT_PIPELINE_ROOT/lib/roadmap.sh"
+# shellcheck source=../lib/ci.sh
+. "$SPECKIT_PIPELINE_ROOT/lib/ci.sh"
 
 SPEC_RUN="$SPECKIT_PIPELINE_ROOT/bin/spec-run"
 

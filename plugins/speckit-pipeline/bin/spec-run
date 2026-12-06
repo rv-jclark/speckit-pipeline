@@ -27,6 +27,8 @@ export SPECKIT_PIPELINE_ROOT
 . "$SPECKIT_PIPELINE_ROOT/lib/common.sh"
 # shellcheck source=../lib/verify.sh
 . "$SPECKIT_PIPELINE_ROOT/lib/verify.sh"
+# shellcheck source=../lib/ci.sh
+. "$SPECKIT_PIPELINE_ROOT/lib/ci.sh"
 
 # Take the phase down with us. Without this, signalling the runner leaves the
 # `claude -p` child running — with its full tool allowance, in the repository,
@@ -640,6 +642,19 @@ finishing a coupled pair of tasks is worth two extra minutes, whereas pushing
 through another eight tasks is not.
 EOF
     tasks_digest "${FEATURE_DIR:-}"
+    cat <<'EOF'
+
+DO NOT WAIT FOR CI. Push and end the pass. When a pass ticks nothing and the
+branch's pull request carries what it pushed, the RUNNER waits on the checks with
+no model running, then writes .pipeline/ci-report.md in the feature directory
+(green, or red with the failures grouped by file and error) and starts the next
+pass on it. So never poll `gh run view`, `gh pr checks` or `gh run watch`, and
+never sleep waiting for a run: measured on a field run, a pass re-ran
+`gh run view <id> --json status,conclusion` every turn or two, at this phase's
+price per turn, to learn what the runner learns for nothing. A task that needs
+CI to pass stays unchecked until a report says so.
+EOF
+    ci_report_pointer "${FEATURE_DIR:-}"
   fi
   cat <<'EOF'
 
@@ -823,6 +838,135 @@ tasks_digest() { # tasks_digest <feature_dir>
   ' "$f" 2>/dev/null || true
 }
 
+# After a pass that ticked nothing: is the phase waiting on CI rather than on a
+# human, and if so, wait for CI and say whether to run another pass.
+#
+# Returns 0 to run another pass, 2 to stop for a human (having said why), and 3
+# when CI is not what the phase is waiting on, so the ordinary stall applies.
+#
+# Why this exists. Measured on a field run (spec 550): the project ran no tests
+# locally, so CI, at ~55 minutes a run, was the only test signal. Each implement
+# pass fixed code, pushed, and could not tick "CI green" because CI had not
+# finished, so it stopped as "needs a human", and a supervising session with a
+# context of several hundred thousand tokens woke up to wait for checks, fetch the
+# failed logs, write the failures into a file and resume — four rounds, 600 → 125
+# → 19 failures, all of it mechanical. A later pass started polling `gh run view`
+# itself, every turn or two, at the implement model's price per turn.
+#
+# The runner decides this from git and gh, not from anything the pass says: the
+# branch has an open PR, the PR carries exactly the local HEAD (so the work was
+# pushed), and its checks were not already finished before the pass ended (if
+# they were, the pass could have read them, and waiting tells it nothing new).
+#
+# It stops for a human when CI is red with the same failures as last round, when
+# the failure count has not fallen for two rounds, when nothing new was pushed
+# since CI last ran, after max_ci_rounds, or when the PR conflicts with its base
+# (GitHub runs no PR checks on a conflicted PR, so pushes are never tested).
+# Each further pass still counts against max_passes and the run's budget.
+_ci_after_stall() {
+  local pr="" sha="" head report
+  IFS=$'\t' read -r pr sha < <(ci_pr_for_branch "$REPO" 2>/dev/null) || true
+  [ -n "$pr" ] && [ -n "$sha" ] || return 3
+  head=$(git -C "$REPO" rev-parse HEAD 2>/dev/null) || return 3
+  if [ "$sha" != "$head" ]; then
+    dim "  · pull request #$pr carries ${sha:0:8}, not HEAD ${head:0:8}: this pass's work was not pushed, so CI has not seen it"
+    return 3
+  fi
+  if [ "$sha" = "$ci_last_sha" ]; then
+    if [ "$ci_last_result" = green ]; then
+      warn "$id — CI is green on ${sha:0:8} and pass $pass still ticked nothing; stopping the loop"
+      say  "  What is left is not waiting on CI. Read the remaining tasks:"
+      grep -n '^[[:space:]]*-[[:space:]]*\[[[:space:]]\]' "${FEATURE_DIR:-}/tasks.md" 2>/dev/null |
+        grep -v '🛑[[:space:]]*BLOCKED' | head -5 | cut -c1-160 | sed 's/^/    /'
+    else
+      warn "$id — pass $pass pushed nothing new since CI ran on ${sha:0:8}; stopping the loop"
+      say  "  The CI report it was given is ${FEATURE_DIR:-<feature>}/.pipeline/ci-report.md."
+      say  "  A pass that reads it and changes nothing needs a human to look at why."
+    fi
+    return 2
+  fi
+  ci_round=$((ci_round + 1))
+  if [ "$ci_round" -gt "$max_ci_rounds" ]; then
+    warn "$id — $max_ci_rounds CI round(s) used; stopping the loop"
+    say  "  Raise max_ci_rounds only if the failure count was falling each round."
+    return 2
+  fi
+  say "  waiting on CI — pull request #$pr at ${sha:0:8}, round $ci_round/$max_ci_rounds (no model running)"
+  report="${FEATURE_DIR:-}/.pipeline/ci-report.md"
+  mkdir -p "${FEATURE_DIR:-}/.pipeline"
+  ci_await_checks "$REPO" "$pr" "$sha"
+  case "$CI_RESULT" in
+    green)
+      # Checks that had all finished before the pass did were there to be read.
+      # Waiting on them told the runner nothing the pass could not have known.
+      if [ -n "$CI_DONE_AT" ] && [ "$CI_DONE_AT" -le "$pass_end" ] && [ -z "$ci_last_sha" ]; then
+        dim "  · CI was already green on ${sha:0:8} before the pass ended, so it is not what the pass is waiting on"
+        ci_round=$((ci_round - 1))
+        return 3
+      fi
+      ci_green_report "$report" "$pr" "$sha" "$ci_round"
+      ok "$id — CI green on #$pr at ${sha:0:8} after ${CI_WAITED}s ($CI_TOTAL check(s)); next pass can tick on it"
+      ci_last_sha="$sha"; ci_last_result=green
+      return 0;;
+    red)
+      ci_failure_digest "$REPO" "$report" "$pr" "$sha" "$ci_round"
+      say "  CI red on #$pr at ${sha:0:8}: $CI_FAIL_COUNT failure(s) in $CI_FAILED${ci_last_count:+ (last round: $ci_last_count)}"
+      say "  digest: $report"
+      if [ -n "$ci_last_hash" ] && [ "$CI_FAIL_HASH" = "$ci_last_hash" ]; then
+        warn "$id — the same failures came back after a round of fixes; stopping the loop"
+        say  "  Read the digest: the pass is not converging on these."
+        return 2
+      fi
+      if [ -n "$ci_last_count" ] && [ "$CI_FAIL_COUNT" -ge "$ci_last_count" ]; then
+        ci_flat=$((ci_flat + 1))
+      else
+        ci_flat=0
+      fi
+      if [ "$ci_flat" -ge 2 ]; then
+        warn "$id — the CI failure count has not fallen for 2 rounds ($CI_FAIL_COUNT now); stopping the loop"
+        return 2
+      fi
+      ci_last_sha="$sha"; ci_last_result=red; ci_last_count="$CI_FAIL_COUNT"; ci_last_hash="$CI_FAIL_HASH"
+      return 0;;
+    conflict)
+      warn "$id — pull request #$pr conflicts with its base, so GitHub runs no PR checks on it"
+      say  "  The pushes so far are untested. Merge the base into the branch, resolve the"
+      say  "  conflicts, push, and run spec-run --resume."
+      return 2;;
+    moved)
+      warn "$id — pull request #$pr moved off ${sha:0:8} while the runner waited: someone else pushed"
+      say  "  Its checks now describe their commit, not this pass's. Run spec-run --resume when settled."
+      return 2;;
+    none)
+      warn "$id — pull request #$pr has no checks after ${CI_WAITED}s, so there is no CI to wait on"
+      return 2;;
+    *)
+      warn "$id — CI on #$pr was still pending after ${CI_WAITED}s (SPEC_ROADMAP_CHECKS_TIMEOUT); stopping the loop"
+      say  "  Nothing was lost: run spec-run --resume once the checks finish."
+      return 2;;
+  esac
+}
+
+# The runner's last CI report, named in the next pass's prompt, with the facts
+# from its head so the pass can see whether it still describes HEAD.
+ci_report_pointer() { # ci_report_pointer <feature_dir>
+  local f="${1:-}/.pipeline/ci-report.md" verdict commit pr fails
+  [ -f "$f" ] || return 0
+  verdict=$(head -1 "$f" | sed 's/^# CI report — //')
+  pr=$(awk '/^pull request:/{print $3; exit}' "$f")
+  commit=$(awk '/^commit:/{print $2; exit}' "$f")
+  fails=$(awk '/^failures:/{print $2; exit}' "$f")
+  printf '\nTHE RUNNER\x27S LAST CI REPORT: %s\n' "$f"
+  printf '  %s on pull request %s at %s%s.\n' "$verdict" "$pr" "${commit:0:8}" "${fails:+, $fails failure(s)}"
+  if [ "$verdict" = red ]; then
+    printf 'Read it before anything else. Fix what it lists, push, and end the pass. It is\n'
+    printf 'grouped by file and by error; fix by cause, not one test at a time.\n'
+  else
+    printf 'A task waiting on CI passing for that commit can be ticked on the strength of it.\n'
+  fi
+  printf 'If HEAD has moved past that commit, the report describes the past.\n'
+}
+
 # Run a phase repeatedly, each pass a FRESH process, until its task list is clear.
 #
 # Why: cost is ~linear in cache_read, which is ~98% of a phase's input and grows
@@ -849,8 +993,15 @@ run_phase_chunked() { # run_phase_chunked <phase_json>
   # that understates the phase by an order of magnitude — and it is the phase most
   # worth measuring, so the field would be most wrong exactly where it matters.
   local tot_read=0 tot_write=0 tot_in=0 tot_out=0 u
+  # The CI wait's memory across passes (see _ci_after_stall). Read there through
+  # bash's dynamic scope, so they are declared here and nowhere else.
+  local ci_on=1 max_ci_rounds ci_round=0 ci_last_sha="" ci_last_result="" \
+        ci_last_count="" ci_last_hash="" ci_flat=0 pass_end=0 crc
   id=$(jq -r '.id' <<<"$pj")
   max_passes=$(jq -r '.max_passes // 12' <<<"$pj")
+  max_ci_rounds=$(jq -r '.max_ci_rounds // 6' <<<"$pj")
+  [ "$(jq -r '.ci_wait // true' <<<"$pj")" = false ] && ci_on=0
+  [ "${SPEC_RUN_CI_WAIT:-1}" = 0 ] && ci_on=0
 
   # An ABSENT task list is not a finished one. Chunking needs an artifact to
   # measure progress against; with none there is nothing to loop on, and treating
@@ -903,6 +1054,7 @@ run_phase_chunked() { # run_phase_chunked <phase_json>
     # and broke the count that proves no phase was silently skipped.
     say "  pass $pass/$max_passes — $before task(s) open"
     run_phase "$pj"; rc=$?
+    pass_end=$(date +%s)
     if [ "$rc" -ne 0 ]; then FORCE="$saved_force"; return "$rc"; fi
 
     if [ -n "$STATE" ] && [ "$DRY_RUN" -eq 0 ]; then
@@ -920,6 +1072,14 @@ run_phase_chunked() { # run_phase_chunked <phase_json>
     # the progress available to it, and must not read as one that ticked nothing.
     after=$(tasks_open "${FEATURE_DIR:-}")
     if [ "${after:-0}" -ge "${before:-0}" ]; then
+      # Waiting on CI is not waiting on a human. When the pass pushed to an open
+      # pull request, the runner waits on its checks with no model running and,
+      # once they finish, starts the next pass on the result. See _ci_after_stall.
+      crc=3
+      if [ "$ci_on" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
+        _ci_after_stall; crc=$?
+        [ "$crc" -eq 0 ] && continue
+      fi
       FORCE="$saved_force"
       # A stalled loop is WAITING ON YOU, not broken — exit 2, not 1. The two are
       # different facts and the roadmap treats them differently: 1 fails the entry
@@ -931,6 +1091,14 @@ run_phase_chunked() { # run_phase_chunked <phase_json>
       # describes it wrongly — nothing failed, the remainder simply is not the
       # phase's to do. The guard still stops the loop, which is its whole point;
       # it just stops calling this a failure.
+      if [ "$crc" -eq 2 ]; then
+        # _ci_after_stall already said why; the generic advice would contradict it.
+        if [ -n "$STATE" ]; then
+          state_phase_set_totals "$STATE" "$id" "$tot_cost" "$tot_turns" "$pass"
+          state_phase_set_usage  "$STATE" "$id" "$tot_read" "$tot_write" "$tot_in" "$tot_out"
+        fi
+        return 2
+      fi
       warn "$id — pass $pass ticked nothing ($before → $after open); stopping the loop"
       say  "  Looping again would spend without progressing. Either the remaining"
       say  "  task(s) need a human — a browser check, a judgement call, a decision"
