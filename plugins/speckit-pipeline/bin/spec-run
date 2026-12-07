@@ -803,11 +803,11 @@ tasks_digest() { # tasks_digest <feature_dir>
       total[g]++; tot++
       # A BLOCKED task is owed, not open (see tasks_open): pointing a pass at a
       # group whose only remainder is blocked sends it to work it cannot do.
-      if ($0 ~ /^[[:space:]]*[-*][[:space:]]*\[[[:space:]]\][[:space:]]*(T[0-9]+[[:space:]]+)?(\[[A-Z0-9]+\][[:space:]]*)*🛑[[:space:]]*BLOCKED/) next
+      if ($0 ~ /^[[:space:]]*[-*][[:space:]]*\[[[:space:]]\][[:space:]]*(T[0-9]+(\.[0-9]+)*[a-z]?[[:space:]]+)?(\[[A-Za-z0-9]+\][[:space:]]*)*(\*\*|__)?🛑[[:space:]]*BLOCKED/) next
       if ($0 ~ /^[[:space:]]*[-*][[:space:]]*\[[[:space:]]\]/) {
         un[g]++; unt++
         # The task id, when there is one: `- [ ] T045 [P] do the thing`.
-        if (match($0, /T[0-9]+/)) ids[g] = ids[g] (ids[g] == "" ? "" : " ") substr($0, RSTART, RLENGTH)
+        if (match($0, /T[0-9]+(\.[0-9]+)*[a-z]?/)) ids[g] = ids[g] (ids[g] == "" ? "" : " ") substr($0, RSTART, RLENGTH)
       }
     }
     END {
@@ -939,6 +939,10 @@ _ci_after_stall() {
       return 2;;
     none)
       warn "$id — pull request #$pr has no checks after ${CI_WAITED}s, so there is no CI to wait on"
+      return 2;;
+    unreachable)
+      warn "$id — could not reach GitHub for ${CI_WAITED}s while waiting on #$pr ($CI_FAILED)"
+      say  "  A network problem, not a CI verdict. Run spec-run --resume once it is back."
       return 2;;
     *)
       warn "$id — CI on #$pr was still pending after ${CI_WAITED}s (SPEC_ROADMAP_CHECKS_TIMEOUT); stopping the loop"

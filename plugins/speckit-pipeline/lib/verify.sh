@@ -63,17 +63,17 @@ _tasks_blocked() { # count unchecked tasks the SPEC marks as not-ours-to-do
   c=$(awk '
     { lines[NR] = $0 }
     /^[[:space:]]*[-*][[:space:]]+\[[xX]\]/ {
-      if (match($0, /T[0-9]+/)) done[substr($0, RSTART, RLENGTH)] = 1
+      if (match($0, /T[0-9]+(\.[0-9]+)*[a-z]?/)) done[substr($0, RSTART, RLENGTH)] = 1
     }
     END {
       n = 0
       for (i = 1; i <= NR; i++) {
         l = lines[i]
-        if (l !~ /^[[:space:]]*-[[:space:]]*\[[[:space:]]\][[:space:]]*(T[0-9]+[[:space:]]+)?(\[[A-Z0-9]+\][[:space:]]*)*🛑[[:space:]]*BLOCKED/) continue
-        own = ""; if (match(l, /T[0-9]+/)) own = substr(l, RSTART, RLENGTH)
+        if (l !~ /^[[:space:]]*-[[:space:]]*\[[[:space:]]\][[:space:]]*(T[0-9]+(\.[0-9]+)*[a-z]?[[:space:]]+)?(\[[A-Za-z0-9]+\][[:space:]]*)*(\*\*|__)?🛑[[:space:]]*BLOCKED/) continue
+        own = ""; if (match(l, /T[0-9]+(\.[0-9]+)*[a-z]?/)) own = substr(l, RSTART, RLENGTH)
         why = l; sub(/^.*BLOCKED/, "", why)
         named = 0; open_dep = 0
-        while (match(why, /T[0-9]+/)) {
+        while (match(why, /T[0-9]+(\.[0-9]+)*[a-z]?/)) {
           id = substr(why, RSTART, RLENGTH); why = substr(why, RSTART + RLENGTH)
           if (id == own) continue
           named++; if (!(id in done)) open_dep = 1

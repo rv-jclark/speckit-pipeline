@@ -242,7 +242,7 @@ def _read_json(path):
 # verify.sh's _task_counts. If those change, these must change with them.
 _UNCHECKED = re.compile(r"^[ \t]*-[ \t]*\[[ \t]\]")
 _ANY_BOX = re.compile(r"^[ \t]*[-*][ \t]+\[[ \txX]\]")
-_BLOCKED = re.compile(r"^[ \t]*-[ \t]*\[[ \t]\][ \t]*(T[0-9]+[ \t]+)?(\[[A-Z0-9]+\][ \t]*)*🛑[ \t]*BLOCKED")
+_BLOCKED = re.compile(r"^[ \t]*-[ \t]*\[[ \t]\][ \t]*(T[0-9]+(\.[0-9]+)*[a-z]?[ \t]+)?(\[[A-Za-z0-9]+\][ \t]*)*(\*\*|__)?🛑[ \t]*BLOCKED")
 
 
 def task_counts(feature_dir):

@@ -570,6 +570,28 @@ assert_eq "$v" "needs_input" "so the remainder is open work, and implement runs 
 assert_contains "$(cat "$SPEC_RUN")" "RE-CHECK IT FIRST" \
   "and every implement pass is told to re-check markers before it starts"
 
+# Real task lists number sub-tasks (T069.1b, T077.9) and bold the marker. Both
+# read as open work, so a remainder that was all owed stalled the loop (field
+# report, spec 550). A dotted id read as its stem also broke staleness: a marker
+# waiting on T071.6 was judged against T071, so ticking T071.5 "cleared" it.
+{
+  echo '# Tasks: id-shape fixture'
+  echo
+  echo '## Phase 1'
+  _blk_pad '- [x] T071.5 the sub-task that is done'
+  _blk_pad '- [ ] T067 [P] [US3] 🛑 BLOCKED: needs context B deployed'
+  _blk_pad '- [ ] T069.1b [US6] 🛑 BLOCKED: needs a production token'
+  _blk_pad '- [ ] T070 [P] **🛑 BLOCKED**: needs the merge'
+  _blk_pad '- [ ] T072 🛑 BLOCKED: needs T071.5'
+  _blk_pad '- [ ] T073 🛑 BLOCKED: needs T071.6'
+} > "$BLK/tasks.md"
+# Mutation: restore `T[0-9]+` in the line pattern, and T069.1b is open (3).
+# Restore it in the staleness ids, and T073 reads as waiting on a done T071 (3).
+assert_eq "$(_tasks_blocked "$BLK")" "4" \
+  "dotted and lettered ids, and a bolded marker, are owed; staleness reads the whole id"
+IFS=$'\t' read -r v m < <(verify_phase implement "$BLK" tasks.md)
+assert_eq "$v" "needs_input" "while the stale one is still open work"
+
 printf -- '- [ ] T001 first\n- [ ] T002 second\n- [x] T003 done\n' >> "$FD/tasks.md"
 res=$(verify_phase tasks "$FD" tasks.md)
 assert_eq "$(cut -f1 <<<"$res")" "ok" "a tasks.md with checkboxes passes"
@@ -4045,6 +4067,9 @@ S="${GH_FAKE_STATE:?}"
 case "$1 $2" in
   "repo view")
     [ -n "${GH_FAKE_REPO_FAIL:-}" ] && { echo "HTTP 401: Bad credentials" >&2; exit 1; }
+    # The first GH_FAKE_CONN_FAIL calls cannot reach GitHub.
+    c=$(( $(cat "$S/connfails" 2>/dev/null || echo 0) + 1 )); echo "$c" > "$S/connfails"
+    [ "$c" -le "${GH_FAKE_CONN_FAIL:-0}" ] && { echo "error connecting to api.github.com" >&2; exit 1; }
     echo '{"squashMergeAllowed":true,"mergeCommitAllowed":true,"rebaseMergeAllowed":false}';;
   "pr list")
     state=open; head=""
@@ -4061,6 +4086,7 @@ case "$1 $2" in
     [ -n "$draft" ] && touch "$S/draft.$n"
     echo "https://github.com/o/r/pull/$n";;
   "pr checks")
+    [ -n "${GH_FAKE_CHECKS_CONN:-}" ] && { echo "error connecting to api.github.com" >&2; exit 1; }
     # A CI run a fake phase "triggered" by pushing wins over the test's default.
     if [ -f "$S/checks.json" ]; then cat "$S/checks.json"; exit 0; fi
     cat "${GH_FAKE_CHECKS:-/dev/null}" 2>/dev/null || echo '[]';;
@@ -4434,6 +4460,26 @@ out=$(SPEC_RUN_CI_WAIT=0 ci_run); rc=$?
 assert_eq "$rc" "2" "SPEC_RUN_CI_WAIT=0 keeps the old stall"
 assert_not_contains "$out" "no model running" "and never waits on CI"
 git -C "$AM" checkout -q main 2>/dev/null
+
+# --- an unreachable GitHub is a network problem, not a verdict (field report, spec 550)
+export SPEC_GH_RETRY_DELAY=0
+am_fixture am-flaky
+out=$(GH_FAKE_CONN_FAIL=2 GH_FAKE_CHECKS="$GREEN" SPEC_RUN_CLAUDE_BIN=claude-pipeline \
+      "$SPEC_ROADMAP" run --repo "$AM" --slug rm --base origin/main 2>&1); rc=$?
+# Mutation: call gh once in the gate, and this stops at "cannot read" (rc 2).
+assert_eq "$rc" "0" "a connection error at the merge gate is retried, and the roadmap goes on"
+am_fixture am-offline
+out=$(GH_FAKE_CONN_FAIL=99 GH_FAKE_CHECKS="$GREEN" SPEC_RUN_CLAUDE_BIN=claude-pipeline \
+      "$SPEC_ROADMAP" run --repo "$AM" --slug rm --base origin/main 2>&1); rc=$?
+assert_eq "$rc" "2" "a GitHub that stays unreachable stops at the gate"
+assert_contains "$out" "could not reach GitHub" "reported as a network problem"
+assert_not_contains "$out" "cannot read this repository" "not as a repository it cannot read"
+am_fixture am-unreach
+mkdir -p "$GH_FAKE_STATE"; echo 6 > "$GH_FAKE_STATE/next"
+GH_FAKE_CHECKS_CONN=1 ci_await_checks "$AM" 7 >/dev/null 2>&1
+# Mutation: drop the GH_CONN branch, and with no grace this is "none".
+assert_eq "$CI_RESULT" "unreachable" "inside the CI wait, an unreachable GitHub is not a PR with no checks"
+unset SPEC_GH_RETRY_DELAY
 
 # --- the extractor's other shapes, and the per-repo hook
 _x=$(printf '%s\n' ' FAIL  src/a.test.ts > suite > works' 'src/b.ts(3,7): error TS2322: Type x' \

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# The CI_* and GH_* variables are this file's results, read by its callers.
+# shellcheck disable=SC2034
 # CI: reading a pull request's checks, and turning a red run into a digest a pass
 # can act on.
 #
@@ -28,6 +30,39 @@ _ci_poll()    { printf '%s\n' "${SPEC_ROADMAP_CHECKS_POLL:-30}"; }
 _ci_grace()   { printf '%s\n' "${SPEC_ROADMAP_CHECKS_GRACE:-180}"; }
 _ci_timeout() { printf '%s\n' "${SPEC_ROADMAP_CHECKS_TIMEOUT:-7200}"; }
 
+# A network failure is not an answer. "error connecting to api.github.com" was
+# reported at the merge gate as "gh cannot read this repository" (field report,
+# spec 550), which reads as a permissions problem and is not one; and inside the
+# CI wait an unreachable GitHub looked like a PR with no checks.
+_gh_conn_error() { # _gh_conn_error <stderr text>
+  grep -qiE 'error connecting to|connection (reset|refused)|i/o timeout|TLS handshake|could not resolve host|no such host|unexpected EOF|HTTP 50[234]|Bad Gateway|Service Unavailable|Gateway Timeout|timed out' <<<"${1:-}"
+}
+
+# Run gh in a repository, retrying connection errors only. Sets GH_OUT (stdout),
+# GH_ERR (stderr), GH_RC, and GH_CONN=1 when the last failure was a connection
+# error. Any other failure is returned at once: retrying a 404 or a refusal
+# asks the same question and gets the same answer.
+#   SPEC_GH_RETRIES      attempts in all (4)
+#   SPEC_GH_RETRY_DELAY  seconds before the first retry, doubling (5)
+GH_OUT=""; GH_ERR=""; GH_RC=0; GH_CONN=0
+gh_try() { # gh_try <repo> <gh args...>
+  local repo="$1" errf tries delay i=1; shift
+  tries="${SPEC_GH_RETRIES:-4}"; delay="${SPEC_GH_RETRY_DELAY:-5}"
+  errf=$(mktemp "${TMPDIR:-/tmp}/gh-err.XXXXXX" 2>/dev/null) || errf=/dev/null
+  while :; do
+    GH_OUT=$(cd "$repo" && gh "$@" 2>"$errf"); GH_RC=$?
+    GH_ERR=$( [ "$errf" = /dev/null ] || cat "$errf")
+    GH_CONN=0
+    [ "$GH_RC" -eq 0 ] && break
+    _gh_conn_error "$GH_ERR" || break
+    GH_CONN=1
+    [ "$i" -ge "$tries" ] && break
+    sleep "$delay"; delay=$((delay * 2)); i=$((i + 1))
+  done
+  [ "$errf" = /dev/null ] || rm -f "$errf"
+  return "$GH_RC"
+}
+
 # The open pull request for the repository's current branch, and the commit it
 # carries. Prints "<number>\t<head sha>", or nothing (and returns 1) when there is
 # no remote, no branch, no open PR, or gh cannot say.
@@ -50,7 +85,7 @@ ci_pr_for_branch() { # ci_pr_for_branch <repo>
 #   ci_await_checks <repo> <pr> [<sha>]
 #
 # Sets:
-#   CI_RESULT   green | red | conflict | none | timeout | moved
+#   CI_RESULT   green | red | conflict | none | timeout | moved | unreachable
 #   CI_FAILED   comma-separated names of the failed or cancelled checks
 #   CI_TOTAL    how many checks there were
 #   CI_CHECKS   the last `gh pr checks` JSON (name, bucket, link, completedAt)
@@ -85,8 +120,18 @@ ci_await_checks() {
       head=$(cd "$repo" && gh pr view "$pr" --json headRefOid --jq '.headRefOid' 2>/dev/null) || head=""
       if [ -n "$head" ] && [ "$head" != "$sha" ]; then CI_RESULT=moved; return 1; fi
     fi
-    CI_CHECKS=$(cd "$repo" && gh pr checks "$pr" --json name,bucket,link,completedAt 2>/dev/null) || true
-    jq -e 'type == "array"' >/dev/null 2>&1 <<<"${CI_CHECKS:-}" || CI_CHECKS="[]"
+    # `gh pr checks` exits non-zero while checks are pending or failing and still
+    # prints them, so the exit code alone says nothing. What matters is whether
+    # GitHub answered: an unreachable GitHub is NOT "no checks", and does not
+    # spend the grace period. It waits like a pending check, up to the timeout.
+    gh_try "$repo" pr checks "$pr" --json name,bucket,link,completedAt; CI_CHECKS="$GH_OUT"
+    if ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"${CI_CHECKS:-}"; then
+      CI_CHECKS="[]"
+      if [ "$GH_CONN" -eq 1 ]; then
+        [ "$CI_WAITED" -ge "$timeout" ] && { CI_RESULT=unreachable; CI_FAILED="$(head -1 <<<"$GH_ERR")"; return 1; }
+        sleep "$poll"; CI_WAITED=$((CI_WAITED + poll)); continue
+      fi
+    fi
     CI_TOTAL=$(jq -r 'length' <<<"$CI_CHECKS")
     if [ "$CI_TOTAL" -eq 0 ]; then
       [ "$CI_WAITED" -ge "$grace" ] && { CI_RESULT=none; return 1; }

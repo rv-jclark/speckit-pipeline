@@ -508,8 +508,15 @@ auto_merge_entry() {
   [ -n "$remote" ] || { _am_decline "no git remote to push $branch to"; return 2; }
   [ "$branch" != "$base_branch" ] || { _am_decline "the entry is on $base_branch itself, not a branch of its own"; return 2; }
   command -v gh >/dev/null 2>&1 || { _am_decline "the GitHub CLI (gh) is not installed"; return 2; }
-  info=$(cd "$repo" && gh repo view --json squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed 2>&1) || {
-    _am_decline "gh cannot read this repository: $(printf '%s' "$info" | head -1)"; return 2; }
+  if ! gh_try "$repo" repo view --json squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed; then
+    if [ "$GH_CONN" -eq 1 ]; then
+      _am_decline "could not reach GitHub after ${SPEC_GH_RETRIES:-4} tries ($(head -1 <<<"$GH_ERR")): a network problem, not a permissions one; re-run once it is back"
+    else
+      _am_decline "gh cannot read this repository: $(head -1 <<<"${GH_ERR:-$GH_OUT}")"
+    fi
+    return 2
+  fi
+  info="$GH_OUT"
   # The branch's effective rules, because a ruleset can narrow what the repo
   # flags allow (#14): rulesets allowing only `merge`, with "Allow squash" still
   # ticked at repo level, made `gh pr merge --squash` refuse at the gate. An
@@ -596,6 +603,7 @@ Merged automatically once every check is green (\`--no-auto-merge\` turns this o
     none)     _am_decline "pull request #$n has no CI checks, so CI green cannot be established"; return 2;;
     red)      _am_decline "checks failed on pull request #$n: $CI_FAILED"; return 2;;
     timeout)  _am_decline "checks on pull request #$n were still pending after ${CI_WAITED}s"; return 2;;
+    unreachable) _am_decline "could not reach GitHub to read the checks on #$n for ${CI_WAITED}s ($CI_FAILED); re-run once it is back"; return 2;;
     *)        _am_decline "checks on pull request #$n could not be read ($CI_RESULT)"; return 2;;
   esac
   say "    all $CI_TOTAL check(s) green"
