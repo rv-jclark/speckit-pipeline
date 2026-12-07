@@ -864,23 +864,40 @@ tasks_digest() { # tasks_digest <feature_dir>
 # (GitHub runs no PR checks on a conflicted PR, so pushes are never tested).
 # Each further pass still counts against max_passes and the run's budget.
 _ci_after_stall() {
-  local pr="" sha="" head report
-  IFS=$'\t' read -r pr sha < <(ci_pr_for_branch "$REPO" 2>/dev/null) || true
-  [ -n "$pr" ] && [ -n "$sha" ] || return 3
-  head=$(git -C "$REPO" rev-parse HEAD 2>/dev/null) || return 3
-  if [ "$sha" != "$head" ]; then
-    dim "  · pull request #$pr carries ${sha:0:8}, not HEAD ${head:0:8}: this pass's work was not pushed, so CI has not seen it"
-    return 3
+  local pr="" sha="" head report key label heads="" dir set_mode=0 n_prs
+  report="${FEATURE_DIR:-}/.pipeline/ci-report.md"
+  # An entry that declared its pull requests (pull-requests.txt) is waited on as
+  # a SET: every open PR in it, in this repository and others. Otherwise the
+  # checked-out branch's PR, which must carry exactly HEAD.
+  if [ -n "$(ci_pr_set "${FEATURE_DIR:-}")" ]; then
+    set_mode=1
+    heads=$(ci_pr_set_heads "$REPO" "${FEATURE_DIR:-}")
+    if [ -z "$heads" ]; then
+      dim "  · every pull request in pull-requests.txt is merged, closed or unreadable: no CI to wait on"
+      return 3
+    fi
+    n_prs=$(grep -c . <<<"$heads")
+    key=$(printf '%s\n' "$heads" | cksum | awk '{print $1}')
+    label="$n_prs pull request(s) in pull-requests.txt"
+  else
+    IFS=$'\t' read -r pr sha < <(ci_pr_for_branch "$REPO" 2>/dev/null) || true
+    [ -n "$pr" ] && [ -n "$sha" ] || return 3
+    head=$(git -C "$REPO" rev-parse HEAD 2>/dev/null) || return 3
+    if [ "$sha" != "$head" ]; then
+      dim "  · pull request #$pr carries ${sha:0:8}, not HEAD ${head:0:8}: this pass's work was not pushed, so CI has not seen it"
+      return 3
+    fi
+    key="$sha"; label="pull request #$pr at ${sha:0:8}"
   fi
-  if [ "$sha" = "$ci_last_sha" ]; then
+  if [ "$key" = "$ci_last_sha" ]; then
     if [ "$ci_last_result" = green ]; then
-      warn "$id — CI is green on ${sha:0:8} and pass $pass still ticked nothing; stopping the loop"
+      warn "$id — CI is green on $label and pass $pass still ticked nothing; stopping the loop"
       say  "  What is left is not waiting on CI. Read the remaining tasks:"
       grep -n '^[[:space:]]*-[[:space:]]*\[[[:space:]]\]' "${FEATURE_DIR:-}/tasks.md" 2>/dev/null |
         grep -v '🛑[[:space:]]*BLOCKED' | head -5 | cut -c1-160 | sed 's/^/    /'
     else
-      warn "$id — pass $pass pushed nothing new since CI ran on ${sha:0:8}; stopping the loop"
-      say  "  The CI report it was given is ${FEATURE_DIR:-<feature>}/.pipeline/ci-report.md."
+      warn "$id — pass $pass pushed nothing new since CI ran on $label; stopping the loop"
+      say  "  The CI report it was given is $report."
       say  "  A pass that reads it and changes nothing needs a human to look at why."
     fi
     return 2
@@ -891,26 +908,38 @@ _ci_after_stall() {
     say  "  Raise max_ci_rounds only if the failure count was falling each round."
     return 2
   fi
-  say "  waiting on CI — pull request #$pr at ${sha:0:8}, round $ci_round/$max_ci_rounds (no model running)"
-  report="${FEATURE_DIR:-}/.pipeline/ci-report.md"
+  say "  waiting on CI — $label, round $ci_round/$max_ci_rounds (no model running)"
   mkdir -p "${FEATURE_DIR:-}/.pipeline"
-  ci_await_checks "$REPO" "$pr" "$sha"
+  if [ "$set_mode" -eq 1 ]; then
+    dir="${FEATURE_DIR:-}/.pipeline/ci-digests"; rm -rf "$dir"; mkdir -p "$dir"
+    ci_await_set "$REPO" "$heads" "$dir" "$ci_round"
+    pr="${CI_SET_BAD:-}"
+  else
+    ci_await_checks "$REPO" "$pr" "$sha"
+    pr="#$pr"
+  fi
   case "$CI_RESULT" in
     green)
       # Checks that had all finished before the pass did were there to be read.
       # Waiting on them told the runner nothing the pass could not have known.
       if [ -n "$CI_DONE_AT" ] && [ "$CI_DONE_AT" -le "$pass_end" ] && [ -z "$ci_last_sha" ]; then
-        dim "  · CI was already green on ${sha:0:8} before the pass ended, so it is not what the pass is waiting on"
+        dim "  · CI was already green on $label before the pass ended, so it is not what the pass is waiting on"
         ci_round=$((ci_round - 1))
         return 3
       fi
-      ci_green_report "$report" "$pr" "$sha" "$ci_round"
-      ok "$id — CI green on #$pr at ${sha:0:8} after ${CI_WAITED}s ($CI_TOTAL check(s)); next pass can tick on it"
-      ci_last_sha="$sha"; ci_last_result=green
+      if [ "$set_mode" -eq 1 ]; then ci_set_report "$report" green "$heads" "$dir" "$ci_round"
+      else ci_green_report "$report" "${pr#\#}" "$sha" "$ci_round"; fi
+      ok "$id — CI green on $label after ${CI_WAITED}s; next pass can tick on it"
+      ci_last_sha="$key"; ci_last_result=green
       return 0;;
     red)
-      ci_failure_digest "$REPO" "$report" "$pr" "$sha" "$ci_round"
-      say "  CI red on #$pr at ${sha:0:8}: $CI_FAIL_COUNT failure(s) in $CI_FAILED${ci_last_count:+ (last round: $ci_last_count)}"
+      if [ "$set_mode" -eq 1 ]; then
+        ci_set_report "$report" red "$heads" "$dir" "$ci_round"
+        say "  CI red on $CI_SET_RED: $CI_FAIL_COUNT failure(s)${ci_last_count:+ (last round: $ci_last_count)}"
+      else
+        ci_failure_digest "$REPO" "$report" "${pr#\#}" "$sha" "$ci_round"
+        say "  CI red on $pr at ${sha:0:8}: $CI_FAIL_COUNT failure(s) in $CI_FAILED${ci_last_count:+ (last round: $ci_last_count)}"
+      fi
       say "  digest: $report"
       if [ -n "$ci_last_hash" ] && [ "$CI_FAIL_HASH" = "$ci_last_hash" ]; then
         warn "$id — the same failures came back after a round of fixes; stopping the loop"
@@ -926,26 +955,26 @@ _ci_after_stall() {
         warn "$id — the CI failure count has not fallen for 2 rounds ($CI_FAIL_COUNT now); stopping the loop"
         return 2
       fi
-      ci_last_sha="$sha"; ci_last_result=red; ci_last_count="$CI_FAIL_COUNT"; ci_last_hash="$CI_FAIL_HASH"
+      ci_last_sha="$key"; ci_last_result=red; ci_last_count="$CI_FAIL_COUNT"; ci_last_hash="$CI_FAIL_HASH"
       return 0;;
     conflict)
-      warn "$id — pull request #$pr conflicts with its base, so GitHub runs no PR checks on it"
+      warn "$id — pull request $pr conflicts with its base, so GitHub runs no PR checks on it"
       say  "  The pushes so far are untested. Merge the base into the branch, resolve the"
       say  "  conflicts, push, and run spec-run --resume."
       return 2;;
     moved)
-      warn "$id — pull request #$pr moved off ${sha:0:8} while the runner waited: someone else pushed"
+      warn "$id — pull request $pr moved while the runner waited: someone else pushed"
       say  "  Its checks now describe their commit, not this pass's. Run spec-run --resume when settled."
       return 2;;
     none)
-      warn "$id — pull request #$pr has no checks after ${CI_WAITED}s, so there is no CI to wait on"
+      warn "$id — pull request $pr has no checks after ${CI_WAITED}s, so there is no CI to wait on"
       return 2;;
     unreachable)
-      warn "$id — could not reach GitHub for ${CI_WAITED}s while waiting on #$pr ($CI_FAILED)"
+      warn "$id — could not reach GitHub for ${CI_WAITED}s while waiting on $pr ($CI_FAILED)"
       say  "  A network problem, not a CI verdict. Run spec-run --resume once it is back."
       return 2;;
     *)
-      warn "$id — CI on #$pr was still pending after ${CI_WAITED}s (SPEC_ROADMAP_CHECKS_TIMEOUT); stopping the loop"
+      warn "$id — CI on $pr was still pending after ${CI_WAITED}s (SPEC_ROADMAP_CHECKS_TIMEOUT); stopping the loop"
       say  "  Nothing was lost: run spec-run --resume once the checks finish."
       return 2;;
   esac
@@ -957,11 +986,15 @@ ci_report_pointer() { # ci_report_pointer <feature_dir>
   local f="${1:-}/.pipeline/ci-report.md" verdict commit pr fails
   [ -f "$f" ] || return 0
   verdict=$(head -1 "$f" | sed 's/^# CI report — //')
-  pr=$(awk '/^pull request:/{print $3; exit}' "$f")
+  # The whole line: a set report lists several references.
+  pr=$(awk '/^pull request:/{sub(/^pull request:[[:space:]]*/, ""); print; exit}' "$f")
   commit=$(awk '/^commit:/{print $2; exit}' "$f")
   fails=$(awk '/^failures:/{print $2; exit}' "$f")
   printf '\nTHE RUNNER\x27S LAST CI REPORT: %s\n' "$f"
-  printf '  %s on pull request %s at %s%s.\n' "$verdict" "$pr" "${commit:0:8}" "${fails:+, $fails failure(s)}"
+  case "$commit" in
+    *[!0-9a-f]*|"") printf '  %s on %s%s.\n' "$verdict" "$pr" "${fails:+, $fails failure(s)}";;
+    *) printf '  %s on pull request %s at %s%s.\n' "$verdict" "$pr" "${commit:0:8}" "${fails:+, $fails failure(s)}";;
+  esac
   if [ "$verdict" = red ]; then
     printf 'Read it before anything else. Fix what it lists, push, and end the pass. It is\n'
     printf 'grouped by file and by error; fix by cause, not one test at a time.\n'

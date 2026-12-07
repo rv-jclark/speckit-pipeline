@@ -724,6 +724,7 @@ $SKL/speckit-tasks/SKILL.md|Each probe must FAIL on the pre-change code|and requ
 $SKL/speckit-tasks/SKILL.md|One guards task, in the final phase|and generates the guards task
 $SKL/speckit-implement/SKILL.md|Single source, by construction|implement makes one thing CALL the other
 $SKL/speckit-implement/SKILL.md|gh pr create --draft|implement opens a draft PR at the first commit
+$SKL/speckit-implement/SKILL.md|pull-requests.txt|implement records every PR the feature ships as
 $SKL/speckit-implement/SKILL.md|record the reversal there|implement records a reversed decision before continuing
 $SKL/speckit-review/SKILL.md|Review AGAINST the invariant list|review checks against the invariant list
 $SKL/speckit-review/SKILL.md|enumerate its set EXHAUSTIVELY|enumerating each set exhaustively
@@ -4088,6 +4089,7 @@ case "$1 $2" in
   "pr checks")
     [ -n "${GH_FAKE_CHECKS_CONN:-}" ] && { echo "error connecting to api.github.com" >&2; exit 1; }
     # A CI run a fake phase "triggered" by pushing wins over the test's default.
+    if [ -f "$S/checks.$3.json" ]; then cat "$S/checks.$3.json"; exit 0; fi
     if [ -f "$S/checks.json" ]; then cat "$S/checks.json"; exit 0; fi
     cat "${GH_FAKE_CHECKS:-/dev/null}" 2>/dev/null || echo '[]';;
   "pr view")
@@ -4097,6 +4099,8 @@ case "$1 $2" in
     case "$*" in *headRefOid*)
       case "$3" in
         [0-9]*) b=$(cat "$S/branch.$3" 2>/dev/null) || exit 1
+                # Asked for the state too: a merged PR is not OPEN, so prints nothing.
+                case "$*" in *state*) [ -f "$S/merged.$3" ] && exit 0;; esac
                 git -C "$GH_FAKE_REMOTE" rev-parse -q --verify "refs/heads/$b" 2>/dev/null || exit 1;;
         *)      b=$(git branch --show-current); [ -f "$S/pr.$b" ] || exit 1; n=$(cat "$S/pr.$b")
                 [ -f "$S/merged.$n" ] && exit 0
@@ -4412,7 +4416,7 @@ assert_eq "$rc" "0" "a pass waiting on CI is resumed by the runner, not handed t
 assert_contains "$out" "no model running" "the runner waits on the checks itself"
 assert_contains "$out" "3 failure(s) in tests" "a red run is counted from its failure lines"
 assert_contains "$out" "(last round: 3)" "and compared with the round before"
-assert_contains "$out" "CI green on #7" "until the checks pass"
+assert_contains "$out" "CI green on pull request #7" "until the checks pass"
 assert_contains "$out" "task list clear after 4 pass" "and the pass after green ticks the CI task"
 assert_contains "$(cat "$CIS/prompt.1")" "DO NOT WAIT FOR CI" "every implement pass is told not to poll CI itself"
 assert_contains "$(cat "$CIS/prompt.2")" "LAST CI REPORT" "the pass after a red run is pointed at the report"
@@ -4424,6 +4428,52 @@ assert_contains "$D" "AssertionError: assert 1 == 2" "and by error, past a brack
 assert_not_contains "$D" "2026-12-05T" "with GitHub's timestamps stripped"
 assert_not_contains "$D" "Process completed with exit code" "and without the generic exit-code annotation"
 assert_contains "$(cat "$CIS/report.4")" "CI report — green" "the green report is what the last pass ticked on"
+
+# --- an entry that ships as several pull requests is waited on as a set
+cat > "$FAKE/claude-ciset" <<'FAKEEOF'
+#!/usr/bin/env bash
+for a in "$@"; do [ "$a" = "--help" ] && exit 0; done
+S="${GH_FAKE_STATE:?}"
+k=$(( $(cat "$S/pass" 2>/dev/null || echo 0) + 1 )); echo "$k" > "$S/pass"
+printf '%s' "$*" > "$S/prompt.$k"
+fd="$(pwd)/specs/001-ci"; f="$fd/tasks.md"; rep="$fd/.pipeline/ci-report.md"
+[ -f "$rep" ] && cp "$rep" "$S/report.$k"
+if [ -f "$rep" ] && head -1 "$rep" | grep -q green; then
+  sed 's/^- \[ \] T001/- [x] T001/' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+else
+  read -r a b < <(sed -n "${k}p" "$S/scenario")
+  echo "$k" >> work.txt; git add work.txt; git commit -qm "pass $k"
+  git push -q origin HEAD 2>/dev/null; git push -q origin HEAD:refs/heads/001-ci-b 2>/dev/null
+  cp "$S/checks.$a" "$S/checks.7.json"; cp "$S/checks.$b" "$S/checks.8.json"
+fi
+echo '{"total_cost_usd":0.02,"num_turns":3,"duration_ms":5,"result":"STATUS: ok"}'
+FAKEEOF
+chmod +x "$FAKE/claude-ciset"
+ciset_fixture() { # ciset_fixture <name> <scenario lines...>
+  ci_fixture "$@"
+  git -C "$AM" push -q origin 001-ci 2>/dev/null; (cd "$AM" && gh pr create --head 001-ci >/dev/null)
+  git -C "$AM" push -q origin 001-ci:refs/heads/001-ci-b 2>/dev/null; (cd "$AM" && gh pr create --head 001-ci-b >/dev/null)
+  printf 'o/r#7   # the stack base\n\n#8\nnot a reference\n' > "$AM/specs/001-ci/pull-requests.txt"
+}
+assert_eq "$(ci_pr_set "$WORK" ; printf 'o/r#7  # c\n#8\nx#9\n' > "$WORK/pull-requests.txt"; ci_pr_set "$WORK" | paste -sd ' ' -)" \
+  "o/r#7 #8" "pull-requests.txt is read as references, comments and junk dropped"
+ciset_fixture ci-set "red3 green" "green red1" "green green"
+out=$(SPEC_RUN_CLAUDE_BIN=claude-ciset "$SPEC_RUN" --repo "$AM" --feature-dir "$AM/specs/001-ci" --only implement 2>&1); rc=$?
+# Mutation: ignore pull-requests.txt, and only #7 (the branch's PR) is watched:
+# round 2's red on #8 is never seen and the loop ends a pass early.
+assert_eq "$rc" "0" "an entry's declared pull requests are waited on as a set"
+assert_contains "$out" "2 pull request(s) in pull-requests.txt" "every open PR in the file"
+assert_contains "$(cat "$CIS/report.2")" "red on:       o/r#7" "a red PR in the set is named in the report"
+assert_contains "$(cat "$CIS/report.3")" "red on:       #8" "including one that is not the checked-out branch's"
+assert_contains "$(cat "$CIS/report.3")" "failures:     1" "with the failures counted across the set"
+assert_contains "$(cat "$CIS/prompt.2")" "red on o/r#7 #8, 3 failure(s)" "and the next pass is told which PRs it covers"
+assert_contains "$out" "task list clear after 4 pass" "until every PR is green"
+git -C "$AM" checkout -q main 2>/dev/null
+ciset_fixture ci-set-merged "red3 green" "green green"
+touch "$CIS/merged.8"
+out=$(SPEC_RUN_CLAUDE_BIN=claude-ciset "$SPEC_RUN" --repo "$AM" --feature-dir "$AM/specs/001-ci" --only implement 2>&1); rc=$?
+assert_contains "$out" "1 pull request(s) in pull-requests.txt" "a merged PR in the set is skipped"
+git -C "$AM" checkout -q main 2>/dev/null
 
 # --- the same failures twice: not converging, so a human looks
 ci_fixture ci-same red3 red3

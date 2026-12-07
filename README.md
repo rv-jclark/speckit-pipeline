@@ -886,6 +886,12 @@ Two guards matter more than the saving:
   executable `.specify/ci-digest` (stripped log on stdin, one failure per line
   out) replaces that. `SPEC_RUN_CI_WAIT=0`, or `"ci_wait": false` on the phase,
   turns it off. Every pass is also told not to poll CI itself.
+- **An entry that ships as several pull requests is waited on as a set.** List
+  them in `FEATURE_DIR/pull-requests.txt`, one `owner/repo#N` (or `#N`) per line;
+  implement adds each PR it opens. When that file exists, the runner waits on
+  every open PR in it, in this repository and others, and writes one report:
+  which PRs are red, and each one's failures. Merged and closed PRs are skipped.
+  It waits on them one after another, so a stack's base reports first.
 - **An absent `tasks.md` runs once; it does not skip.** Chunking needs an artifact
   to measure against, and treating "no task list" as "no work to do" would
   silently skip implementation altogether.
@@ -1449,7 +1455,7 @@ reports success over a directory the rest of the pipeline cannot find.
 ## Tests
 
 ```bash
-./tests/run.sh          # shellcheck + 828 fixture assertions
+./tests/run.sh          # shellcheck + 838 fixture assertions
 ```
 
 **The suite is hermetic.** A stub runner shadows the real `claude` for the whole
@@ -1617,7 +1623,7 @@ the one thing it exists to measure.
 ## Tests, and what they cost to run
 
 ```bash
-./tests/run.sh          # shellcheck + 828 assertions, ~3.5 minutes
+./tests/run.sh          # shellcheck + 838 assertions, ~3.5 minutes
 ```
 
 Hermetic: a stub runner shadows the real `claude` for the whole run, so nothing

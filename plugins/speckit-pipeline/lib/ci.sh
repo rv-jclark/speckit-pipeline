@@ -80,9 +80,22 @@ ci_pr_for_branch() { # ci_pr_for_branch <repo>
   printf '%s\n' "$out"
 }
 
+# A pull request reference: a bare number (the repository's own) or
+# owner/repo#N (another repository's). Sets CI_PRN and CI_SLUG.
+CI_PRN=""; CI_SLUG=""
+_ci_ref() { # _ci_ref <ref>
+  case "$1" in
+    */*'#'*) CI_SLUG="${1%%#*}"; CI_PRN="${1##*#}";;
+    '#'*)    CI_SLUG="";         CI_PRN="${1#\#}";;
+    *)       CI_SLUG="";         CI_PRN="$1";;
+  esac
+}
+
 # Wait for every check on a pull request to finish, with no model running.
 #
 #   ci_await_checks <repo> <pr> [<sha>]
+#
+# <pr> is a number, or owner/repo#N for a pull request in another repository.
 #
 # Sets:
 #   CI_RESULT   green | red | conflict | none | timeout | moved | unreachable
@@ -101,8 +114,10 @@ ci_pr_for_branch() { # ci_pr_for_branch <repo>
 # repository without CI has none forever.
 CI_RESULT=""; CI_FAILED=""; CI_TOTAL=0; CI_CHECKS="[]"; CI_DONE_AT=""; CI_WAITED=0
 ci_await_checks() {
-  local repo="$1" pr="$2" sha="${3:-}" mstate head pending
+  local repo="$1" pr sha="${3:-}" mstate head pending
   local poll grace timeout
+  local -a R=()
+  _ci_ref "$2"; pr="$CI_PRN"; [ -n "$CI_SLUG" ] && R=(-R "$CI_SLUG")
   poll=$(_ci_poll); grace=$(_ci_grace); timeout=$(_ci_timeout)
   CI_RESULT=""; CI_FAILED=""; CI_TOTAL=0; CI_CHECKS="[]"; CI_DONE_AT=""; CI_WAITED=0
   while :; do
@@ -112,19 +127,19 @@ ci_await_checks() {
     # computed in the background and reads UNKNOWN at first, hence every poll.
     # An unreadable answer is not evidence either way.
     mstate=$(cd "$repo" && gh pr view "$pr" --json mergeable,mergeStateStatus \
-               --jq '.mergeable + " " + .mergeStateStatus' 2>/dev/null) || mstate=""
+               --jq '.mergeable + " " + .mergeStateStatus' ${R[@]+"${R[@]}"} 2>/dev/null) || mstate=""
     case "$mstate" in
       CONFLICTING*|*DIRTY) CI_RESULT=conflict; return 1;;
     esac
     if [ -n "$sha" ]; then
-      head=$(cd "$repo" && gh pr view "$pr" --json headRefOid --jq '.headRefOid' 2>/dev/null) || head=""
+      head=$(cd "$repo" && gh pr view "$pr" --json headRefOid --jq '.headRefOid' ${R[@]+"${R[@]}"} 2>/dev/null) || head=""
       if [ -n "$head" ] && [ "$head" != "$sha" ]; then CI_RESULT=moved; return 1; fi
     fi
     # `gh pr checks` exits non-zero while checks are pending or failing and still
     # prints them, so the exit code alone says nothing. What matters is whether
     # GitHub answered: an unreachable GitHub is NOT "no checks", and does not
     # spend the grace period. It waits like a pending check, up to the timeout.
-    gh_try "$repo" pr checks "$pr" --json name,bucket,link,completedAt; CI_CHECKS="$GH_OUT"
+    gh_try "$repo" pr checks "$pr" --json name,bucket,link,completedAt ${R[@]+"${R[@]}"}; CI_CHECKS="$GH_OUT"
     if ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"${CI_CHECKS:-}"; then
       CI_CHECKS="[]"
       if [ "$GH_CONN" -eq 1 ]; then
@@ -183,6 +198,8 @@ _ci_failure_lines() { # stdin (stripped log) -> stdout
 #
 #   ci_failure_digest <repo> <out_file> <pr> <sha> <round>
 #
+# <pr> as for ci_await_checks: a number, or owner/repo#N.
+#
 # Reads CI_CHECKS (from ci_await_checks). Sets CI_FAIL_COUNT — unique failure
 # lines, plus one for each failed check with none recognised — and CI_FAIL_HASH,
 # a fingerprint of the failure set, so "the same failures came back" is a
@@ -194,7 +211,9 @@ _ci_failure_lines() { # stdin (stripped log) -> stdout
 CI_FAIL_COUNT=0; CI_FAIL_HASH=""
 ci_failure_digest() {
   local repo="$1" out="$2" pr="$3" sha="$4" round="$5"
-  local tmp hook name link job lines n all="" unmatched=""
+  local tmp hook name link job lines n all="" unmatched="" api_repo="{owner}/{repo}"
+  _ci_ref "$pr"; [ -n "$CI_SLUG" ] && api_repo="$CI_SLUG"
+  case "$pr" in */*) ;; '#'*) ;; *) pr="#$pr";; esac
   tmp=$(mktemp "${TMPDIR:-/tmp}/ci-log.XXXXXX") || return 1
   hook="$repo/.specify/ci-digest"; [ -x "$hook" ] || hook=""
   CI_FAIL_COUNT=0
@@ -206,7 +225,7 @@ ci_failure_digest() {
       CI_FAIL_COUNT=$((CI_FAIL_COUNT + 1)); all="$all"$'\n'"check:$name"
       continue
     fi
-    if ! (cd "$repo" && gh api "repos/{owner}/{repo}/actions/jobs/$job/logs") 2>/dev/null | _ci_strip_log > "$tmp"; then
+    if ! (cd "$repo" && gh api "repos/$api_repo/actions/jobs/$job/logs") 2>/dev/null | _ci_strip_log > "$tmp"; then
       : # an unreadable log is reported below as an empty one
     fi
     if [ -n "$hook" ]; then lines=$("$hook" < "$tmp" 2>/dev/null) || lines=""
@@ -225,7 +244,7 @@ ci_failure_digest() {
   CI_FAIL_HASH=$(printf '%s\n' "$all" | cksum | awk '{print $1}')
   {
     printf '# CI report — red\n\n'
-    printf 'pull request: #%s\ncommit:       %s\nround:        %s\nchecks failed: %s\nfailures:     %s\n\n' \
+    printf 'pull request: %s\ncommit:       %s\nround:        %s\nchecks failed: %s\nfailures:     %s\n\n' \
       "$pr" "$sha" "$round" "$CI_FAILED" "$CI_FAIL_COUNT"
     printf 'Written by the runner after CI finished on that commit. Fix these, push, and\n'
     printf 'end the pass: the runner waits on the next CI run and writes this file again.\n'
@@ -268,11 +287,103 @@ _ci_error_of() { # stdin failure lines -> one error summary per line
 ci_green_report() { # ci_green_report <out_file> <pr> <sha> <round>
   {
     printf '# CI report — green\n\n'
-    printf 'pull request: #%s\ncommit:       %s\nround:        %s\nchecks:       %s, all passed or skipped\n\n' \
-      "$2" "$3" "$4" "$CI_TOTAL"
+    local pr="$2"; case "$pr" in */*|'#'*) ;; *) pr="#$pr";; esac
+    printf 'pull request: %s\ncommit:       %s\nround:        %s\nchecks:       %s, all passed or skipped\n\n' \
+      "$pr" "$3" "$4" "$CI_TOTAL"
     printf 'Written by the runner after CI finished on that commit. A task that waits on\n'
     printf 'CI passing for this commit can be ticked on the strength of this file.\n\n```\n'
     jq -r '.[] | "\(.bucket)\t\(.name)"' <<<"$CI_CHECKS"
     printf '```\n'
   } > "$1"
+}
+
+# ----------------------------------------------------- an entry's PR set -----
+# One entry can ship as several pull requests: a stack in one repository, and
+# companions in others. Measured on spec 550: four stacked PRs in one
+# repository and five in four others, every CI round of which needed a
+# supervising agent to read and relaunch, because the runner watched only the
+# checked-out branch's PR.
+#
+# The set is DATA, in FEATURE_DIR/pull-requests.txt: one owner/repo#N (or a
+# bare #N for this repository) per line; blank lines and anything after a `#`
+# that follows whitespace are ignored. Implement adds each PR it opens. A merged
+# or closed PR in it is skipped: its CI no longer gates anything.
+ci_pr_set() { # ci_pr_set <feature_dir>  -> one reference per line
+  local f="${1:-}/pull-requests.txt"
+  [ -f "$f" ] || return 0
+  LC_ALL=C awk '{ sub(/[[:space:]]+#.*$/, ""); sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "")
+                  if ($0 ~ /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#[0-9]+$/) print }' "$f"
+}
+
+# The head commit of every OPEN pull request in the set, "<ref>\t<sha>" per line.
+# An unreadable PR is left out; a set that reads as empty is no set.
+ci_pr_set_heads() { # ci_pr_set_heads <repo> <feature_dir>
+  local repo="$1" ref line
+  local -a R
+  while IFS= read -r ref; do
+    _ci_ref "$ref"; R=(); [ -n "$CI_SLUG" ] && R=(-R "$CI_SLUG")
+    line=$(cd "$repo" && gh pr view "$CI_PRN" --json state,headRefOid \
+             --jq 'select(.state == "OPEN") | .headRefOid' ${R[@]+"${R[@]}"} 2>/dev/null) || continue
+    [ -n "$line" ] && printf '%s\t%s\n' "$ref" "$line"
+  done < <(ci_pr_set "$2")
+  return 0
+}
+
+# Wait on every PR in a heads list (from ci_pr_set_heads), one after another.
+# Sets CI_RESULT for the set: the first PR that is neither green nor red stops
+# it (CI_SET_BAD names that PR); otherwise red if any is red (CI_SET_RED lists
+# them), else green. CI_DONE_AT is the latest completion across the set and
+# CI_WAITED the total wait. Each red PR's digest is written to <dir>/<i>.digest.
+CI_SET_RED=""; CI_SET_BAD=""
+ci_await_set() { # ci_await_set <repo> <heads> <digest_dir> <round>
+  local repo="$1" heads="$2" dir="$3" round="$4" ref sha i=0 waited=0 done_at="" any_red=""
+  CI_SET_RED=""; CI_SET_BAD=""
+  while IFS=$'\t' read -r ref sha; do
+    [ -n "$ref" ] || continue
+    i=$((i + 1))
+    ci_await_checks "$repo" "$ref" "$sha"
+    waited=$((waited + CI_WAITED))
+    if [ -n "$CI_DONE_AT" ] && { [ -z "$done_at" ] || [ "$CI_DONE_AT" -gt "$done_at" ]; }; then done_at="$CI_DONE_AT"; fi
+    case "$CI_RESULT" in
+      green) ;;
+      red)   any_red=1; CI_SET_RED="${CI_SET_RED:+$CI_SET_RED, }$ref"
+             ci_failure_digest "$repo" "$dir/$i.digest" "$ref" "$sha" "$round";;
+      *)     CI_SET_BAD="$ref"; CI_WAITED=$waited; CI_DONE_AT="$done_at"; return 1;;
+    esac
+  done <<<"$heads"
+  CI_WAITED=$waited; CI_DONE_AT="$done_at"
+  if [ -n "$any_red" ]; then CI_RESULT=red; return 1; fi
+  CI_RESULT=green; return 0
+}
+
+# One report for the whole set, in the shape of a single PR's, so the pass and
+# ci_report_pointer read it the same way. Sets CI_FAIL_COUNT (summed over the
+# set) and CI_FAIL_HASH (over every PR's failure set).
+ci_set_report() { # ci_set_report <out_file> <green|red> <heads> <digest_dir> <round>
+  local out="$1" verdict="$2" heads="$3" dir="$4" round="$5" f n h="" refs
+  refs=$(cut -f1 <<<"$heads" | paste -sd ' ' -)
+  CI_FAIL_COUNT=0
+  for f in "$dir"/*.digest; do
+    [ -f "$f" ] || continue
+    n=$(awk '/^failures:/{print $2; exit}' "$f"); CI_FAIL_COUNT=$((CI_FAIL_COUNT + ${n:-0}))
+    h="$h$(sed -n '/^## /,$p' "$f" | cksum | awk '{print $1}')"
+  done
+  CI_FAIL_HASH=$(printf '%s' "$h" | cksum | awk '{print $1}')
+  {
+    printf '# CI report — %s\n\n' "$verdict"
+    printf 'pull request: %s\ncommit:       several, one per pull request below\nround:        %s\n' "$refs" "$round"
+    [ "$verdict" = red ] && printf 'red on:       %s\nfailures:     %s\n' "$CI_SET_RED" "$CI_FAIL_COUNT"
+    printf '\nWritten by the runner after CI finished on every pull request of this entry.\n'
+    if [ "$verdict" = red ]; then
+      printf 'Fix these, push, and end the pass: the runner waits on the next CI runs.\n'
+    else
+      printf 'A task waiting on CI passing for these commits can be ticked on the strength of it.\n'
+    fi
+    printf '\n## The set\n\n```\n%s\n```\n' "$heads"
+    for f in "$dir"/*.digest; do
+      [ -f "$f" ] || continue
+      printf '\n## %s\n\n' "$(awk '/^pull request:/{print $3; exit}' "$f")"
+      sed -n '/^commit:/,$p' "$f" | sed 's/^## /### /'
+    done
+  } > "$out"
 }
