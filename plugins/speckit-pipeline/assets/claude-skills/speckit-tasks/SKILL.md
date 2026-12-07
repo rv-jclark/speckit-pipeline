@@ -83,6 +83,7 @@ You **MUST** consider the user input before proceeding (if not empty).
    - Phase 3+: One phase per user story (in priority order from spec.md)
    - Each phase includes: story goal, independent test criteria, tests (if requested), implementation tasks
    - Final Phase: Polish & cross-cutting concerns
+   - Then, only if needed: Live verification, holding every task that needs a merge, deploy or production (see Phase Structure)
    - All tasks must follow the strict checklist format (see Task Generation Rules below)
    - Clear file paths for each task
    - Dependencies section showing story completion order
@@ -249,6 +250,12 @@ those tasks are shaped decides whether they get done or rot.
   - Within each story: Invariant probes → Tests (if requested) → Models → Services → Endpoints → Integration
   - Each phase should be a complete, independently testable increment
 - **Final Phase**: Polish & Cross-Cutting Concerns
+- **After it, if any**: Live verification. Every task that needs a merge, a
+  deploy, production data, a production token or a signed-in browser goes
+  HERE, never in an earlier phase. A pass works the phases in order and cannot
+  do these, so one placed earlier sits in front of work it could do (measured:
+  twice, an unblocked polish task sat behind a phase of deploy-only tasks, and
+  one of those cost a whole pass). Open each with `🛑 BLOCKED:` and what it waits on.
 
 ## Done When
 

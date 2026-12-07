@@ -725,6 +725,11 @@ $SKL/speckit-tasks/SKILL.md|One guards task, in the final phase|and generates th
 $SKL/speckit-implement/SKILL.md|Single source, by construction|implement makes one thing CALL the other
 $SKL/speckit-implement/SKILL.md|gh pr create --draft|implement opens a draft PR at the first commit
 $SKL/speckit-implement/SKILL.md|pull-requests.txt|implement records every PR the feature ships as
+$SKL/speckit-implement/SKILL.md|Fix the defect class, not the instance|implement surveys a remediation's defect class before fixing one site
+$SKL/speckit-review/SKILL.md|read the remediation diff, not the feature again|a later review round reads the remediation diff and the invariants
+$SKL/speckit-review/SKILL.md|immediately BEFORE the first of those trailing phases|review files remediation before a trailing all-BLOCKED live phase
+$SKL/speckit-review/SKILL.md|Name the defect CLASS|review names the defect class in a remediation task
+$SKL/speckit-tasks/SKILL.md|Live verification. Every task that needs a merge|tasks puts merge, deploy and production tasks in a last phase
 $SKL/speckit-implement/SKILL.md|record the reversal there|implement records a reversed decision before continuing
 $SKL/speckit-review/SKILL.md|Review AGAINST the invariant list|review checks against the invariant list
 $SKL/speckit-review/SKILL.md|enumerate its set EXHAUSTIVELY|enumerating each set exhaustively
@@ -4419,6 +4424,7 @@ assert_contains "$out" "(last round: 3)" "and compared with the round before"
 assert_contains "$out" "CI green on pull request #7" "until the checks pass"
 assert_contains "$out" "task list clear after 4 pass" "and the pass after green ticks the CI task"
 assert_contains "$(cat "$CIS/prompt.1")" "DO NOT WAIT FOR CI" "every implement pass is told not to poll CI itself"
+assert_not_contains "$(cat "$CIS/prompt.1")" "TESTS IN CI ONLY" "a repository that sets no tests policy is not told it is CI-only"
 assert_contains "$(cat "$CIS/prompt.2")" "LAST CI REPORT" "the pass after a red run is pointed at the report"
 assert_contains "$(cat "$CIS/prompt.2")" "red on pull request #7" "with its verdict stated in the prompt"
 D=$(cat "$CIS/report.2")
@@ -4473,6 +4479,14 @@ ciset_fixture ci-set-merged "red3 green" "green green"
 touch "$CIS/merged.8"
 out=$(SPEC_RUN_CLAUDE_BIN=claude-ciset "$SPEC_RUN" --repo "$AM" --feature-dir "$AM/specs/001-ci" --only implement 2>&1); rc=$?
 assert_contains "$out" "1 pull request(s) in pull-requests.txt" "a merged PR in the set is skipped"
+git -C "$AM" checkout -q main 2>/dev/null
+
+# --- a repository whose tests run in CI only says so, and implement is told
+ci_fixture ci-only green
+printf '{"tests":"ci-only"}\n' > "$AM/.specify/pipeline.json"
+out=$(ci_run); rc=$?
+# Mutation: drop _handoff_tests_policy from the implement handoff.
+assert_contains "$(cat "$CIS/prompt.1")" "TESTS IN CI ONLY" "\"tests\": \"ci-only\" in .specify/pipeline.json reaches the implement prompt"
 git -C "$AM" checkout -q main 2>/dev/null
 
 # --- the same failures twice: not converging, so a human looks

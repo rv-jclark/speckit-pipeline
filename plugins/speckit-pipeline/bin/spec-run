@@ -596,6 +596,26 @@ two rounds checked the same thing and none proved anything stayed fixed.
 EOF
 }
 
+# A repository can say its tests run in CI only, in .specify/pipeline.json:
+#   { "tests": "ci-only" }
+# Measured (spec 550): the workspace rule was CI only, and an implement pass
+# ran a test file locally anyway, because nothing in its prompt said so and the
+# rule lived in a CLAUDE.md the pass weighed against "verify your work".
+_handoff_tests_policy() {
+  local cfg="${REPO:-}/.specify/pipeline.json"
+  [ -f "$cfg" ] || return 0
+  [ "$(jqd "$cfg" '.tests' local)" = ci-only ] || return 0
+  cat <<'EOF'
+
+THIS REPOSITORY RUNS ITS TESTS IN CI ONLY (.specify/pipeline.json: "tests": "ci-only").
+Do not run the test suite, a test file, or a single test locally, by any runner
+(pytest, jest, vitest, go test, cargo test, npm test, make test or a wrapper of
+them). Write and change tests as the tasks say, then push: CI runs them, and the
+runner hands the next pass CI's report. Checks the repository's own rules name
+as local-safe (a linter, a type check, a guard script) are still yours to run.
+EOF
+}
+
 handoff_extra() { # handoff_extra <phase_id> <chunked>
   case "$1" in
     tasks) _handoff_tasks; return 0;;
@@ -656,6 +676,7 @@ CI to pass stays unchecked until a report says so.
 EOF
     ci_report_pointer "${FEATURE_DIR:-}"
   fi
+  _handoff_tests_policy
   cat <<'EOF'
 
 YOU HAVE NO BROWSER AND NO NETWORK EGRESS. There is no display here, and `curl`,

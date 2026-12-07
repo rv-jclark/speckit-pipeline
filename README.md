@@ -892,6 +892,9 @@ Two guards matter more than the saving:
   every open PR in it, in this repository and others, and writes one report:
   which PRs are red, and each one's failures. Merged and closed PRs are skipped.
   It waits on them one after another, so a stack's base reports first.
+- **A repository whose tests run in CI only can say so.** `.specify/pipeline.json`
+  with `{"tests": "ci-only"}` tells every implement pass not to run tests
+  locally, by any runner, and to push and let the runner bring back CI's report.
 - **An absent `tasks.md` runs once; it does not skip.** Chunking needs an artifact
   to measure against, and treating "no task list" as "no work to do" would
   silently skip implementation altogether.
@@ -1455,7 +1458,7 @@ reports success over a directory the rest of the pipeline cannot find.
 ## Tests
 
 ```bash
-./tests/run.sh          # shellcheck + 838 fixture assertions
+./tests/run.sh          # shellcheck + 845 fixture assertions
 ```
 
 **The suite is hermetic.** A stub runner shadows the real `claude` for the whole
@@ -1623,7 +1626,7 @@ the one thing it exists to measure.
 ## Tests, and what they cost to run
 
 ```bash
-./tests/run.sh          # shellcheck + 838 assertions, ~3.5 minutes
+./tests/run.sh          # shellcheck + 845 assertions, ~3.5 minutes
 ```
 
 Hermetic: a stub runner shadows the real `claude` for the whole run, so nothing

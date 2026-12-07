@@ -149,6 +149,26 @@ say in your coverage notes which files you read and which you sampled. **Do not
 `cat` the whole diff into the transcript if it is enormous** — every later turn
 re-reads it. Read by file, in the order `--stat` suggests matters.
 
+**On a later round, read the remediation diff, not the feature again.** When a
+previous `review.md` exists, this is round N+1. Its job is to check what the
+remediation changed and to re-check the invariants, not to start a fresh
+whole-feature hunt: measured on one feature, rounds 2 and 3 each re-read
+everything and each came back with a new finding in a corner nobody had
+touched, which kept the swirl going. So on round N+1:
+
+1. Re-run every probe in `review-probes/` (step 5 below). A probe that held
+   last round and fails now is a regression the remediation introduced.
+2. Read `git diff <commit of the previous review.md>..HEAD` (find it with
+   `git log -1 --format=%H -- FEATURE_DIR/review.md`) in full. That is the
+   remediation, and it is where new defects live.
+3. Re-check the **whole invariant table** member by member. It is short, and
+   it is what catches a fix that held in one place and broke a sibling.
+4. Read whole-feature code only where the remediation diff or an invariant
+   leads you there.
+
+A defect in code the remediation did not touch, and that no invariant covers,
+was there last round too. It goes to § Follow-ups unless it is a BLOCKER.
+
 If there is no base branch to compare against (a detached checkout, a missing
 remote), fall back to reading the files that `tasks.md` and `plan.md` name, and
 record in `review.md` that you reviewed the present state rather than a diff.
@@ -299,7 +319,16 @@ Appending, per the same contract `/speckit-converge` uses:
 
 1. Find the maximum existing task ID `M` and the highest phase number; the new
    phase is the next one.
-2. Append one section: `## Phase N: Review remediation`.
+2. Append one section: `## Phase N: Review remediation`. **Except when tasks.md
+   ends in phases whose open tasks are ALL `🛑 BLOCKED`** (live verification,
+   anything waiting on a merge, a deploy or production). Then insert the new
+   section immediately BEFORE the first of those trailing phases, give it that
+   phase's number, and add one to the number of each phase after it, so that
+   number order and file order stay the same. Change nothing else in those
+   headings, and no task IDs. A remediation appended after the live phase
+   would sit behind work no pass can do, and a checker that orders phases by
+   number would then report the live phase as out of place (measured: both
+   happened on one feature, and it was fixed by hand each round).
 3. One checklist item per blocking finding, BLOCKERs first, IDs `T{M+1:03d}`
    onward, never reusing or renumbering an existing ID:
 
@@ -310,6 +339,10 @@ Appending, per the same contract `/speckit-converge` uses:
    ```
 
    For a violated invariant, the probe-adoption task comes before its fix.
+
+   Name the defect CLASS in the task, not only the instance: "preview and pass
+   disagree (preview≠pass) — F4 is one site; survey every preview/pass pair".
+   The implement pass that picks it up fixes the class.
 
 4. Do not modify, reorder or re-tick any existing task. Do not touch `spec.md`
    or `plan.md`.
