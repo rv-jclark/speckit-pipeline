@@ -753,10 +753,55 @@ used to be reported as "no CI checks", which hid the cause.
 `"auto_merge": false` in the roadmap file so it survives every run. Merging is
 then yours as before; the runner stops at each entry with manual instructions.
 
-⚠️ **One repository per entry.** The runner pushes and merges the branch of the
-repository the roadmap runs in. An entry whose work spans several repositories
-(a workspace of nested service repos) gets its outer branch merged and nothing
-else; merge the service PRs yourself, or keep auto-merge off for that roadmap.
+⚠️ **One repository per entry, unless you declare a merge plan.** Without one,
+the runner pushes and merges the branch of the repository the roadmap runs in,
+and nothing else. An entry whose work spans several repositories, or that has to
+land in a fixed order with deploys in between, gets a **merge plan**.
+
+#### Merge plans: several PRs, in order, with deploy waits
+
+A `merge_plan` on the entry replaces "merge the entry's branch":
+
+```json
+{ "slug": "two-views", "merge_plan": [
+    { "merge": "acme/context#740" },
+    { "await_deploy": { "repo": "acme/context", "workflow": "deploy.yml", "timeout_minutes": 60 } },
+    { "pause": "commit the live migration report, then re-run" },
+    { "merge": "acme/context#737" },
+    { "merge": "acme/workflow#310" } ] }
+```
+
+| step | what the runner does |
+|---|---|
+| `merge: "owner/repo#N"` | the gate's own checks for that PR (open, ready, no conflict, every check green on its head), then `gh pr merge --match-head-commit` with the method that repository and its rules allow. No `--admin`. |
+| `await_deploy` | waits for `workflow`'s run on the merge commit of the previous merge in that repository (`branch` defaults to that PR's base); anything but `success` stops the plan |
+| `pause: "<text>"` | stops with exit 2 and prints the text; the next run continues after it |
+
+**A plan runs only once a person approves it.** Run
+`spec-roadmap approve-merge-plan <entry>` yourself, in a terminal. It lists every
+step with the PR it would merge, asks you to type the entry's name back, and
+records the plan's sha256. The runner compares that hash before every step, so
+a plan a phase wrote, or one edited after approval, does not run. The command
+refuses without an interactive terminal. That raises the bar for an agent rather
+than making it impossible, and nothing in the pipeline's prompts runs or
+suggests it. `show` says whether each entry's plan is approved.
+
+**Each step asks GitHub whether it is done**, not the state file: a merged PR,
+or a deploy that succeeded, is passed over on a re-run. Only a pause, which
+GitHub cannot see, is recorded. The plan never skips or reorders a step.
+
+**Stacked PRs are restacked, never rewritten.** After a squash merge of A, a PR B
+stacked on it still carries A's original commits, and GitHub calls it
+conflicting. Before B's step, the runner proves that A's merge commit has
+exactly A's tree, and that A's head is in B. It then pushes a merge commit onto B
+that has B's own tree and A's merge commit as a second parent: what
+`git merge -s ours` makes. It pushes only as a fast-forward, and retargets B if
+it pointed at A's branch. If either proof fails (the base had other work in
+A's squash, say), it stops and asks you to restack B yourself.
+
+**Not supported: `run` steps**, where the runner would run a command after a
+deploy. Post-deploy tasks need production credentials, and phases have none by
+design. Use a `pause` for them.
 
 ### How it knows an entry has landed
 
@@ -1458,7 +1503,7 @@ reports success over a directory the rest of the pipeline cannot find.
 ## Tests
 
 ```bash
-./tests/run.sh          # shellcheck + 845 fixture assertions
+./tests/run.sh          # shellcheck + 887 fixture assertions
 ```
 
 **The suite is hermetic.** A stub runner shadows the real `claude` for the whole
@@ -1626,7 +1671,7 @@ the one thing it exists to measure.
 ## Tests, and what they cost to run
 
 ```bash
-./tests/run.sh          # shellcheck + 845 assertions, ~3.5 minutes
+./tests/run.sh          # shellcheck + 887 assertions, ~3.5 minutes
 ```
 
 Hermetic: a stub runner shadows the real `claude` for the whole run, so nothing

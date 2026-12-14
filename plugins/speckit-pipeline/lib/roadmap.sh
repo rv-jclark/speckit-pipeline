@@ -111,6 +111,17 @@ roadmap_validate() { # roadmap_validate <file>  -> prints reason and returns 1 o
   if [ -n "$dupes" ]; then
     printf 'duplicate slugs: %s — each entry becomes its own feature branch\n' "$dupes"; return 1
   fi
+
+  # A merge plan is checked here, before any phase is billed, rather than at the
+  # gate after the entry has run. Its validator lives in lib/mergeplan.sh.
+  local s p why
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    p=$(jq -c --arg s "$s" '.entries[] | select(.slug == $s) | .merge_plan' "$f")
+    if declare -F merge_plan_validate >/dev/null 2>&1; then
+      why=$(merge_plan_validate "$p") || { printf 'entry %s: %s\n' "$s" "$why"; return 1; }
+    fi
+  done < <(jq -r '.entries[] | select(has("merge_plan")) | .slug' "$f")
   return 0
 }
 
@@ -485,6 +496,36 @@ _am_pick_method() {
       else ($ok[0] // "") end' 2>/dev/null
 }
 
+# Steps 3 and 4 of the gate, shared with the merge-plan path: commit what the
+# pipeline left uncommitted, then push the entry's branch. 0, or 2 with the reason.
+_am_commit_and_push() { # <repo> <slug> <title> <remote> <branch>
+  local repo="$1" slug="$2" title="$3" remote="$4" branch="$5" paths n addable out
+  # 3. Commit what the pipeline left uncommitted. Implement commits only
+  #    sometimes, so without this nearly every entry would reach the push with
+  #    its work still in the tree. Our own bookkeeping (.pipeline/, roadmap
+  #    state, feature.json) is never swept in — it changes after this commit.
+  paths=$(_am_changed_paths "$repo")
+  if [ -n "$paths" ]; then
+    n=$(printf '%s\n' "$paths" | grep -c .)
+    addable=$(_am_addable_paths "$repo" "$paths")
+    # shellcheck disable=SC2086 # one path per line; word-splitting is wanted, globbing is not
+    { [ -z "$addable" ] || ( set -f; IFS=$'\n'; git -C "$repo" --literal-pathspecs add -A -- $addable ) >/dev/null 2>&1; } &&
+    git -C "$repo" commit -q -m "feat($slug): ${title:-$slug}" \
+        -m "Committed by spec-roadmap auto-merge: the pipeline's uncommitted output ($n path(s))." \
+        >/dev/null 2>&1 || { _am_decline "could not commit the entry's $n uncommitted path(s)"; return 2; }
+    say "    committed $n path(s) the pipeline left uncommitted"
+    printf '%s\n' "$paths" | head -8 | sed 's/^/      /'
+    [ "$n" -gt 8 ] && dim "      … and $((n - 8)) more"
+  fi
+
+  # 4. Push. Never forced: a rejected push means the remote branch has work this
+  #    one does not, and that is for a human to reconcile.
+  out=$(git -C "$repo" push --quiet -u "$remote" "$branch" 2>&1) || {
+    _am_decline "git push was refused: $(printf '%s' "$out" | tail -1)"; return 2; }
+
+  return 0
+}
+
 auto_merge_entry() {
   local repo="$1" base="$2" fdir="$3" branch="$4" slug="$5" title="$6"
   local st review remote base_branch info rules method out n paths addable p
@@ -500,6 +541,31 @@ auto_merge_entry() {
     needs_input) _am_decline "review.md has unresolved BLOCKER or MAJOR findings"; return 2;;
     *) _am_decline "the review phase did not pass (status: $review)"; return 2;;
   esac
+
+  # 1b. An entry with a declared merge plan merges by the plan, not by its own
+  #     branch's PR (lib/mergeplan.sh). Approval is checked before anything is
+  #     committed or pushed, so an unapproved plan leaves the tree untouched.
+  local plan=""
+  [ -n "${AM_ROADMAP_FILE:-}" ] && plan=$(merge_plan_get "$AM_ROADMAP_FILE" "$slug")
+  if [ -n "$plan" ]; then
+    _mp_check_approved "$AM_STATE_FILE" "$slug" "$plan" || return 2
+    command -v gh >/dev/null 2>&1 || { _am_decline "the GitHub CLI (gh) is not installed"; return 2; }
+    # The entry's own work still goes up first, so its PR (one of the plan's
+    # steps) carries everything the pipeline produced.
+    if [ -n "$branch" ] && [ "$branch" != HEAD ]; then
+      IFS=$'\t' read -r remote base_branch < <(auto_merge_remote "$repo" "$base")
+      if [ -n "$remote" ] && [ "$branch" != "$base_branch" ]; then
+        _am_commit_and_push "$repo" "$slug" "$title" "$remote" "$branch" || return 2
+      fi
+    fi
+    merge_plan_run "$repo" "$AM_STATE_FILE" "$AM_ROADMAP_FILE" "$slug" || return 2
+    git -C "$repo" fetch --quiet 2>/dev/null || true
+    case "$base" in
+      */*) ;;
+      *) [ -n "${remote:-}" ] && git -C "$repo" fetch --quiet "$remote" "$base_branch:$base_branch" 2>/dev/null || true;;
+    esac
+    return 0
+  fi
 
   # 2. Everything that can refuse WITHOUT changing anything, before the commit:
   #    a declined merge must leave the tree exactly as the pipeline left it.
@@ -535,28 +601,7 @@ auto_merge_entry() {
     return 2
   fi
 
-  # 3. Commit what the pipeline left uncommitted. Implement commits only
-  #    sometimes, so without this nearly every entry would reach the push with
-  #    its work still in the tree. Our own bookkeeping (.pipeline/, roadmap
-  #    state, feature.json) is never swept in — it changes after this commit.
-  paths=$(_am_changed_paths "$repo")
-  if [ -n "$paths" ]; then
-    n=$(printf '%s\n' "$paths" | grep -c .)
-    addable=$(_am_addable_paths "$repo" "$paths")
-    # shellcheck disable=SC2086 # one path per line; word-splitting is wanted, globbing is not
-    { [ -z "$addable" ] || ( set -f; IFS=$'\n'; git -C "$repo" --literal-pathspecs add -A -- $addable ) >/dev/null 2>&1; } &&
-    git -C "$repo" commit -q -m "feat($slug): ${title:-$slug}" \
-        -m "Committed by spec-roadmap auto-merge: the pipeline's uncommitted output ($n path(s))." \
-        >/dev/null 2>&1 || { _am_decline "could not commit the entry's $n uncommitted path(s)"; return 2; }
-    say "    committed $n path(s) the pipeline left uncommitted"
-    printf '%s\n' "$paths" | head -8 | sed 's/^/      /'
-    [ "$n" -gt 8 ] && dim "      … and $((n - 8)) more"
-  fi
-
-  # 4. Push. Never forced: a rejected push means the remote branch has work this
-  #    one does not, and that is for a human to reconcile.
-  out=$(git -C "$repo" push --quiet -u "$remote" "$branch" 2>&1) || {
-    _am_decline "git push was refused: $(printf '%s' "$out" | tail -1)"; return 2; }
+  _am_commit_and_push "$repo" "$slug" "$title" "$remote" "$branch" || return 2
 
   # 5. The PR — reusing one a phase or a human already opened.
   n=$(cd "$repo" && gh pr list --head "$branch" --base "$base_branch" --state open \

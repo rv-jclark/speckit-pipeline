@@ -96,6 +96,8 @@ mkbare() { # mkbare <path> <branch>
 . "$PKG/lib/roadmap.sh"
 # shellcheck source=../plugins/speckit-pipeline/lib/ci.sh
 . "$PKG/lib/ci.sh"
+# shellcheck source=../plugins/speckit-pipeline/lib/mergeplan.sh
+. "$PKG/lib/mergeplan.sh"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/speckit-pipeline-tests.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
@@ -125,7 +127,7 @@ if command -v shellcheck >/dev/null 2>&1; then
   t_note "shellcheck $out"
   files=("$SPEC_RUN" "$SPEC_BOOTSTRAP" "$PKG/bin/spec-status" "$PKG/bin/spec-roadmap" "$PKG/bin/spec-upgrade"
          "$PKG/bin/spec-reap" "$PKG/bin/spec-dashboard" "$ROOT/bin/spec-dashboard" "$ROOT/install.sh" "$ROOT/dashboard.sh"
-         "$PKG/lib/common.sh" "$PKG/lib/verify.sh" "$PKG/lib/roadmap.sh" "$PKG/lib/ci.sh"
+         "$PKG/lib/common.sh" "$PKG/lib/verify.sh" "$PKG/lib/roadmap.sh" "$PKG/lib/ci.sh" "$PKG/lib/mergeplan.sh"
          "$ROOT/bin/spec-run" "$ROOT/bin/spec-bootstrap" "$ROOT/bin/spec-status"
          "$ROOT/bin/spec-roadmap" "$ROOT/bin/spec-upgrade" "$ROOT/bin/spec-reap"
          "$ROOT/tests/run.sh")
@@ -2731,7 +2733,11 @@ assert_eq "$rc" "0" "and the result is clean afterwards"
 # Stated as an assertion because the answer is what makes issue #7 closable for
 # spec-bootstrap and spec-roadmap rather than merely unreported.
 tty_readers=$(grep -l '/dev/tty' "$PKG/bin"/* 2>/dev/null | xargs -n1 basename 2>/dev/null | tr '\n' ' ')
-assert_eq "$tty_readers" "spec-upgrade " "spec-upgrade is the ONLY command that prompts"
+# spec-roadmap prompts in ONE place, approve-merge-plan, and refuses outright
+# without a terminal (the merge-plan section asserts both): a human's approval
+# is the point of that command, so it has no --yes.
+assert_eq "$tty_readers" "spec-roadmap spec-upgrade " "only spec-upgrade and approve-merge-plan prompt"
+assert_eq "$(grep -c '/dev/tty' "$PKG/bin/spec-roadmap")" "1" "and spec-roadmap reads the terminal in that one place"
 
 # =================================================================== spec-reap ==
 printf '\nspec-reap\n'
@@ -4601,6 +4607,265 @@ printf '%s\n' '{"entries":{"gone":{"status":"done","feature_dir":"specs/404-x","
 assert_eq "$(roadmap_spent "$SPD" "$SPST")" "7.5" \
   "and one whose pipeline state is gone falls back to the recorded figure"
 
+
+# ------------------------------------------------------- roadmap: merge plan ----
+# An entry that ships as several PRs in several repositories, merged in a fixed
+# order with a deploy wait and a pause between (docs/design/merge-plan.md). A
+# fake `gh` keeps each PR in files and performs REAL squash merges into bare
+# repositories, so the restack is checked against real git objects.
+printf '\nroadmap: merge plan\n'
+MPS="$WORK/mp.gh"; mkdir -p "$MPS"
+cat > "$FAKE/gh" <<'FAKEEOF'
+#!/usr/bin/env bash
+S="${GH_FAKE_STATE:?}"; T="${GH_FAKE_REPOS:?}"
+sub="$1 $2"; shift 2
+n=""; slug=""; json=""; jqf=""; base=""; method=""; match=""; wf=""; commit=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -R) slug="$2"; shift;; --json) json="$2"; shift;; --jq) jqf="$2"; shift;;
+    --base) base="$2"; shift;; --squash|--merge|--rebase) method="$1";;
+    --match-head-commit) match="$2"; shift;; --workflow) wf="$2"; shift;;
+    --commit) commit="$2"; shift;; --branch|--limit) shift;;
+    [0-9]*) n="$1";;
+    repos/*) n="$1";;
+  esac; shift
+done
+k="${slug//\//_}.$n"; R="$T/$slug.git"
+out() { if [ -n "$jqf" ]; then jq -r "$jqf"; else cat; fi; }
+pr_json() {
+  local head mstate=MERGEABLE st=OPEN mc=null hb
+  hb=$(cat "$S/$k.head")
+  if [ -f "$S/$k.merged" ]; then st=MERGED; head=$(cat "$S/$k.mergedhead"); mc="{\"oid\":\"$(cat "$S/$k.merged")\"}"
+  else
+    head=$(git -C "$R" rev-parse "refs/heads/$hb")
+    git -C "$R" update-ref "refs/pull/$n/head" "$head"
+    [ -f "$S/$k.closed" ] && st=CLOSED
+    git -C "$R" merge-tree --write-tree "refs/heads/$(cat "$S/$k.base")" "$head" >/dev/null 2>&1 || mstate=CONFLICTING
+  fi
+  jq -n --argjson n "$n" --arg st "$st" --arg b "$(cat "$S/$k.base")" --arg h "$hb" --arg o "$head" \
+        --argjson mc "$mc" --arg m "$mstate" --argjson d "$([ -f "$S/$k.draft" ] && echo true || echo false)" \
+    '{number:$n, title:("PR " + ($n|tostring)), state:$st, isDraft:$d, baseRefName:$b, headRefName:$h,
+      headRefOid:$o, mergeCommit:$mc, isCrossRepository:false, mergeable:$m,
+      mergeStateStatus:(if $m == "CONFLICTING" then "DIRTY" else "CLEAN" end)}'
+}
+case "$sub" in
+  "repo view") echo '{"squashMergeAllowed":true,"mergeCommitAllowed":true,"rebaseMergeAllowed":false}' | out;;
+  "pr view") [ -f "$S/$k.head" ] || { echo "GraphQL: Could not resolve to a PullRequest" >&2; exit 1; }; pr_json | out;;
+  "pr checks") cat "$S/$k.checks" 2>/dev/null || cat "${GH_FAKE_CHECKS:?}";;
+  "pr ready") rm -f "$S/$k.draft";;
+  "pr edit") echo "$base" > "$S/$k.base"; echo "$slug#$n $base" >> "$S/edits";;
+  "pr merge")
+    [ -f "$S/$k.draft" ] && { echo "still a draft" >&2; exit 1; }
+    head=$(git -C "$R" rev-parse "refs/heads/$(cat "$S/$k.head")")
+    [ -n "$match" ] && [ "$match" != "$head" ] && { echo "head moved" >&2; exit 1; }
+    git -C "$R" merge-tree --write-tree "refs/heads/$(cat "$S/$k.base")" "$head" >/dev/null 2>&1 || { echo "merge conflict" >&2; exit 1; }
+    w="$S/wt.$k"; rm -rf "$w"
+    git clone -q -b "$(cat "$S/$k.base")" "$R" "$w" && git -C "$w" config user.email t@t.invalid && git -C "$w" config user.name t &&
+      git -C "$w" merge --squash -q "$head" >/dev/null && git -C "$w" commit -qm "PR $n (#$n)" &&
+      git -C "$w" push -q origin HEAD || { echo "fake merge failed" >&2; exit 1; }
+    git -C "$w" rev-parse HEAD > "$S/$k.merged"; echo "$head" > "$S/$k.mergedhead"
+    echo "$slug#$n $method" >> "$S/merges"
+    [ -n "${GH_FAKE_DEPLOY:-}" ] && echo "$GH_FAKE_DEPLOY" > "$S/run.${slug//\//_}.$(cat "$S/$k.merged")"
+    :;;
+  "run list") echo "$wf" >> "$S/runlists"; cat "$S/run.${slug//\//_}.$commit" 2>/dev/null || echo '[]';;
+  "api "*) exit 1;;
+  *) echo "fake gh: unhandled: $sub $*" >&2; exit 1;;
+esac
+FAKEEOF
+chmod +x "$FAKE/gh"
+
+# mp_repo <owner/repo>: a bare repository with main, plus a work clone in $W.
+mp_repo() {
+  local d="$MPT/$1.git" w="$MPT/$1.work"
+  mkdir -p "$(dirname "$d")"; mkbare "$w" main
+  git clone -q --bare "$w" "$d"; git -C "$w" remote add origin "$d" 2>/dev/null; git -C "$w" fetch -q origin
+}
+# mp_branch <owner/repo> <branch> <from> <file> <line>: commit a line on a branch.
+mp_branch() {
+  local w="$MPT/$1.work"
+  git -C "$w" checkout -q -B "$2" "$3" && printf '%s\n' "$5" >> "$w/$4" && git -C "$w" add -A &&
+    git -C "$w" commit -qm "$2: $5" && git -C "$w" push -q origin "$2"
+}
+mp_pr() { # <owner/repo> <n> <head> <base>
+  local k="${1//\//_}.$2"
+  echo "$3" > "$MPS/$k.head"; echo "$4" > "$MPS/$k.base"
+}
+
+# The fixture: o/ctx has A (#740) and B (#737), B stacked on A and changing a
+# line A added, so a squash of A leaves B conflicting exactly as spec 550's did.
+# o/wf has #310. The entry's repository is a clone of o/ctx.
+mp_fixture() { # mp_fixture <name>
+  MPT="$WORK/$1"; MPS="$WORK/$1.gh"; rm -rf "$MPT" "$MPS"; mkdir -p "$MPT" "$MPS"
+  export GH_FAKE_STATE="$MPS" GH_FAKE_REPOS="$MPT" SPEC_ROADMAP_GIT_URL="$MPT/%s.git"
+  mp_repo o/ctx; mp_repo o/wf
+  mp_branch o/ctx a main f "a line"
+  mp_branch o/ctx b a f "b line"
+  ( cd "$MPT/o/ctx.work" && sed -i.bak 's/^a line$/a line, changed by b/' f && rm -f f.bak &&
+    mkdir -p specs/001-one && echo '- [x] T001 done' > specs/001-one/tasks.md &&
+    git add -A && git commit -qm "b: changes a's line" && git push -q origin b )
+  mp_branch o/wf w main g "w line"
+  mp_pr o/ctx 740 a main; mp_pr o/ctx 737 b main; mp_pr o/wf 310 w main
+  # The entry's own repository: on its branch b, review passed.
+  MPC="$MPT/entry"
+  git clone -q "$MPT/o/ctx.git" "$MPC"; git -C "$MPC" config user.email t@t.invalid; git -C "$MPC" config user.name t
+  "$SPEC_BOOTSTRAP" "$MPC" >/dev/null 2>&1
+  printf '.specify/\n.claude/\nCLAUDE.md\n' >> "$MPC/.git/info/exclude"
+  git -C "$MPC" checkout -q b
+  mkdir -p "$MPC/specs/001-one/.pipeline" "$MPC/.specify/roadmaps"
+  echo '{"phases":{"review":{"status":"ok"}}}' > "$MPC/specs/001-one/.pipeline/state.json"
+  MPPLAN='[{"merge":"o/ctx#740"},
+           {"await_deploy":{"repo":"o/ctx","workflow":"deploy.yml","timeout_minutes":0}},
+           {"pause":"commit the live migration report"},
+           {"merge":"o/ctx#737"},
+           {"merge":"o/wf#310"}]'
+  jq -n --argjson p "$MPPLAN" '{goal:"g", base:"main",
+    entries:[{slug:"one", title:"first", description:"do one", merge_plan:$p}]}' > "$MPC/.specify/roadmaps/rm.json"
+  MPST="$MPC/.specify/roadmaps/rm.state.json"
+  jq -n '{version:1, slug:"rm", base:"main", entries:{one:{status:"awaiting_merge",
+    feature_dir:"specs/001-one", branch:"b"}}}' > "$MPST"
+}
+mp_approve_by_hand() { # what approve-merge-plan records, for fixtures past that point
+  roadmap_entry_set "$MPST" one "$(jq -n --arg h "$(merge_plan_hash "$(merge_plan_get "$MPC/.specify/roadmaps/rm.json" one)")" \
+    '{merge_plan_sha256:$h, merge_plan_pauses:[]}')"
+}
+mp_run() { "$SPEC_ROADMAP" run --repo "$MPC" --slug rm --base main 2>&1; }
+DEPLOY_OK='[{"databaseId":1,"status":"completed","conclusion":"success","url":"https://x/run/1"}]'
+DEPLOY_BAD='[{"databaseId":2,"status":"completed","conclusion":"failure","url":"https://x/run/2"}]'
+export SPEC_ROADMAP_DEPLOY_POLL=0 GH_FAKE_CHECKS="$GREEN"
+
+# --- the plan's shape is checked before anything runs
+mp_fixture mp-validate
+assert_eq "$(merge_plan_validate "$MPPLAN" && echo ok)" "ok" "a well-formed merge plan validates"
+assert_contains "$(merge_plan_validate '[{"merge":"ctx#740"}]')" "owner/repo#N" "a merge step must name owner/repo#N"
+assert_contains "$(merge_plan_validate '[{"await_deploy":{"repo":"o/ctx","workflow":"d.yml"}},{"merge":"o/ctx#1"}]')" \
+  "no merge before it" "a deploy wait with no merge before it in that repository is refused"
+assert_contains "$(merge_plan_validate '[{"merge":"o/ctx#1"},{"run":"make report"}]')" "not supported" \
+  "run steps are refused: the runner does not execute declared commands"
+assert_contains "$(merge_plan_validate '[{"merge":"o/ctx#1"},{"merge":"o/ctx#1"}]')" "appears twice" \
+  "and so is a PR named twice"
+jq '.entries[0].merge_plan = [{"merge":"nope"}]' "$MPC/.specify/roadmaps/rm.json" > "$WORK/mp.tmp" && mv "$WORK/mp.tmp" "$MPC/.specify/roadmaps/rm.json"
+out=$(mp_run); rc=$?
+assert_eq "$rc" "1" "a roadmap with a malformed merge plan is refused before any phase runs"
+assert_contains "$out" "entry one: step 1" "naming the entry and the step"
+
+# --- nothing runs on an unapproved plan, and approval needs a terminal
+mp_fixture mp-unapproved
+out=$(mp_run); rc=$?
+assert_eq "$rc" "2" "an unapproved merge plan stops at the gate"
+assert_contains "$out" "has not been approved" "saying it has not been approved"
+assert_eq "$([ -f "$MPS/merges" ] && echo merged || echo held)" "held" "and merges nothing"
+out=$(printf 'one\n' | "$SPEC_ROADMAP" approve-merge-plan one --repo "$MPC" --slug rm --base main 2>&1); rc=$?
+assert_eq "$rc" "1" "approve-merge-plan refuses without an interactive terminal"
+assert_contains "$out" "needs an interactive terminal" "and says why"
+assert_eq "$(jq -r '.entries.one.merge_plan_sha256 // "none"' "$MPST")" "none" "recording nothing"
+# With a terminal (a pseudo-terminal from Python's pty module, which works on
+# macOS and Linux alike, where script(1) needs a terminal of its own on macOS),
+# typing the entry back approves it.
+# Probed, not assumed: a sandbox can deny pty devices, and then every "typed"
+# answer is lost and the wrong-name assertion would pass for the wrong reason.
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import os; os.openpty()' 2>/dev/null; then
+  pty() { # PTY_IN=<typed text> pty <cmd...>
+    python3 -c '
+import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+os.write(fd, os.environ.get("PTY_IN", "").encode())
+out = b""
+while True:
+    try:
+        d = os.read(fd, 4096)
+    except OSError:
+        break
+    if not d:
+        break
+    out += d
+os.waitpid(pid, 0)
+sys.stdout.write(out.decode(errors="replace"))' "$@"
+  }
+fi
+if declare -F pty >/dev/null; then
+  out=$(PTY_IN=$'two\n' pty "$SPEC_ROADMAP" approve-merge-plan one --repo "$MPC" --slug rm --base main 2>&1)
+  assert_eq "$(jq -r '.entries.one.merge_plan_sha256 // "none"' "$MPST")" "none" \
+    "at a terminal, typing anything but the entry's name approves nothing"
+  out=$(PTY_IN=$'one\n' pty "$SPEC_ROADMAP" approve-merge-plan one --repo "$MPC" --slug rm --base main 2>&1)
+  assert_contains "$out" "merge o/ctx#740   PR 740" "approval lists each step with the PR it merges"
+  assert_eq "$(jq -r '.entries.one.merge_plan_sha256' "$MPST")" \
+    "$(merge_plan_hash "$(merge_plan_get "$MPC/.specify/roadmaps/rm.json" one)")" \
+    "typing the entry's name records the plan's hash"
+else
+  t_note "no pseudo-terminal available here; approval at a terminal not exercised"
+  PLATFORM_GATED_ASSERTIONS=$((${PLATFORM_GATED_ASSERTIONS:-0} + 3))
+fi
+out=$("$SPEC_ROADMAP" show --repo "$MPC" --slug rm --base main 2>&1)
+assert_contains "$out" "merge plan: 5 step(s)" "show reports the entry's merge plan"
+
+# --- the whole chain: merge, deploy wait, pause; then restack, merge, merge
+mp_fixture mp-chain
+mp_approve_by_hand
+out=$(GH_FAKE_DEPLOY="$DEPLOY_OK" mp_run); rc=$?
+assert_eq "$rc" "2" "the plan stops at its pause"
+# Read after the first run, which pushes the entry's own leftovers onto b.
+b_tree=$(git -C "$MPT/o/ctx.git" rev-parse 'b^{tree}')
+assert_contains "$out" "deploy.yml succeeded" "after merging the first PR and seeing its deploy succeed"
+assert_contains "$out" "commit the live migration report" "printing what the human is to do"
+assert_eq "$(cat "$MPS/merges")" "o/ctx#740 --squash" "having merged only the steps before the pause"
+out=$(GH_FAKE_DEPLOY="$DEPLOY_OK" mp_run); rc=$?
+assert_eq "$rc" "0" "re-run, the plan continues past the pause and finishes"
+assert_eq "$(tr '\n' ',' < "$MPS/merges")" "o/ctx#740 --squash,o/ctx#737 --squash,o/wf#310 --squash," \
+  "merging every PR in the plan's order"
+assert_contains "$out" "restacked o/ctx#737 onto #740's merge commit" "restacking the PR stacked on the squashed one"
+# Mutation: merge origin/main with -s ours instead of #740's merge commit, or skip
+# the restack, and #737 either drops work or stays conflicting.
+assert_eq "$(git -C "$MPT/o/ctx.git" rev-parse "$(cat "$MPS/o_ctx.737.mergedhead")^{tree}")" "$b_tree" \
+  "the restack left #737's files exactly as they were"
+assert_eq "$(git -C "$MPT/o/ctx.git" rev-list --parents -n1 "$(cat "$MPS/o_ctx.737.mergedhead")" | wc -w | tr -d ' ')" "3" \
+  "as a merge commit, not a rewrite: #737's history is kept"
+assert_eq "$(git -C "$MPT/o/ctx.git" show main:f | tr '\n' '|')" "x|a line, changed by b|b line|" \
+  "and main ends with #737's change on top of #740's"
+assert_eq "$(jq -r '.entries.one.status' "$MPST")" "done" "the entry is done once its work is on the base"
+
+# --- an edit after approval voids it
+mp_fixture mp-edited
+mp_approve_by_hand
+jq '.entries[0].merge_plan += [{"merge":"o/wf#999"}]' "$MPC/.specify/roadmaps/rm.json" > "$WORK/mp.tmp" && mv "$WORK/mp.tmp" "$MPC/.specify/roadmaps/rm.json"
+out=$(GH_FAKE_DEPLOY="$DEPLOY_OK" mp_run); rc=$?
+assert_eq "$rc" "2" "a plan edited after approval does not run"
+assert_contains "$out" "changed since it was approved" "and says it changed"
+assert_eq "$([ -f "$MPS/merges" ] && echo merged || echo held)" "held" "merging nothing"
+
+# --- a failed deploy stops the plan
+mp_fixture mp-deploy-red
+mp_approve_by_hand
+out=$(GH_FAKE_DEPLOY="$DEPLOY_BAD" mp_run); rc=$?
+assert_eq "$rc" "2" "a failed deploy stops the plan"
+assert_contains "$out" "concluded failure" "naming its conclusion"
+assert_eq "$(wc -l < "$MPS/merges" | tr -d ' ')" "1" "before any later merge"
+mp_fixture mp-deploy-none
+mp_approve_by_hand
+out=$(mp_run); rc=$?
+assert_contains "$out" "no deploy.yml run" "a deploy that never appears is not a success"
+
+# --- red checks on a step stop it
+mp_fixture mp-red
+mp_approve_by_hand
+echo '[{"name":"test","bucket":"fail"}]' > "$MPS/o_ctx.740.checks"
+out=$(GH_FAKE_DEPLOY="$DEPLOY_OK" mp_run); rc=$?
+assert_eq "$rc" "2" "a red check on a plan step stops the plan"
+assert_contains "$out" "checks failed on o/ctx#740: test" "naming the PR and the check"
+
+# --- a restack that is not provably safe is refused
+# Main gets a commit #740 never had, so #740's squash is not #740's tree, and
+# keeping #737's tree would drop that commit.
+mp_fixture mp-unsafe
+mp_approve_by_hand
+( cd "$MPT/o/ctx.work" && git checkout -q main && git pull -q origin main && echo other > other.txt &&
+  git add -A && git commit -qm other && git push -q origin main )
+out=$(GH_FAKE_DEPLOY="$DEPLOY_OK" mp_run); out=$(GH_FAKE_DEPLOY="$DEPLOY_OK" mp_run); rc=$?
+assert_eq "$rc" "2" "a stacked PR whose parent's squash brought in other work is not restacked"
+assert_contains "$out" "restack #737 yourself" "and the human is asked to"
+assert_eq "$(grep -c '737' "$MPS/merges")" "0" "and it is not merged"
+assert_eq "$(git -C "$MPT/o/ctx.git" rev-list --parents -n1 b | wc -w | tr -d ' ')" "2" "nor pushed to"
 
 printf '\n'
 

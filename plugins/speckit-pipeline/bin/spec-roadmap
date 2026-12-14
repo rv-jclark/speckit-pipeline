@@ -25,6 +25,8 @@ export SPECKIT_PIPELINE_ROOT
 . "$SPECKIT_PIPELINE_ROOT/lib/roadmap.sh"
 # shellcheck source=../lib/ci.sh
 . "$SPECKIT_PIPELINE_ROOT/lib/ci.sh"
+# shellcheck source=../lib/mergeplan.sh
+. "$SPECKIT_PIPELINE_ROOT/lib/mergeplan.sh"
 
 SPEC_RUN="$SPECKIT_PIPELINE_ROOT/bin/spec-run"
 
@@ -37,6 +39,9 @@ USAGE
   spec-roadmap show  [slug]                                 status of every entry
   spec-roadmap run   [slug]                                 run the next entry
   spec-roadmap list                                         roadmaps in this repo
+  spec-roadmap approve-merge-plan <entry> [--slug <name>]   approve an entry's merge
+                                                            plan (for humans, in a
+                                                            terminal; never automated)
 
 OPTIONS
   --repo <path>       repository root (default: git toplevel of cwd)
@@ -81,7 +86,7 @@ EOF
 # ------------------------------------------------------------------ args ------
 CMD="${1:-}"; [ $# -gt 0 ] && shift
 case "$CMD" in
-  plan|show|run|list) ;;
+  plan|show|run|list|approve-merge-plan) ;;
   -h|--help|"") usage; exit 0;;
   --version) pipeline_version; exit 0;;
   *) err "unknown command: $CMD"; usage >&2; exit 3;;
@@ -390,6 +395,57 @@ esac
 export ROADMAP_MERGE_METHOD
 [ -n "$AUTO_MERGE_FLAG" ] && AUTO_MERGE="$AUTO_MERGE_FLAG"
 roadmap_state_init "$ST" "${RM#"$REPO"/}" "$SLUG" "$BASE"
+# Read by auto_merge_entry, for an entry with a merge plan.
+# shellcheck disable=SC2034
+AM_ROADMAP_FILE="$RM"
+# shellcheck disable=SC2034
+AM_STATE_FILE="$ST"
+
+# ------------------------------------------------------ approve-merge-plan ----
+# The one place a merge plan becomes runnable. It records the plan's sha256, and
+# the runner compares that hash before every step, so a plan that a phase
+# writes or edits never runs.
+#
+# It needs an interactive terminal and the entry's slug typed back. A phase has
+# no terminal (claude -p), and a supervising agent piping "y" gets none either.
+# That raises the bar rather than making it unbreakable: an agent with a shell
+# could fake a terminal. The rest of the defence is that nothing in the
+# pipeline's prompts runs or suggests this command, and the README says it is
+# for humans. That is the same limit today's gate has: an agent could call
+# `gh pr merge` itself.
+if [ "$CMD" = approve-merge-plan ]; then
+  ENTRY="$GOAL"
+  [ -n "$ENTRY" ] || die_usage "name the entry whose merge plan you are approving" \
+    "spec-roadmap approve-merge-plan <entry> --slug $SLUG"
+  jq -e --arg s "$ENTRY" 'any(.entries[]; .slug == $s)' "$RM" >/dev/null 2>&1 || \
+    die "roadmap $SLUG has no entry $ENTRY"
+  PLAN=$(merge_plan_get "$RM" "$ENTRY")
+  [ -n "$PLAN" ] || die "entry $ENTRY has no merge_plan" \
+    "add one to ${RM#"$REPO"/} (see docs/design/merge-plan.md), then approve it"
+  if [ ! -t 0 ] || [ ! -t 1 ]; then
+    die "approve-merge-plan needs an interactive terminal" \
+      "it records a person's approval of what gets merged; run it yourself, in a terminal"
+  fi
+  say ""
+  say "merge plan for $(dim_s "$ENTRY"), roadmap $(dim_s "$SLUG")"
+  say ""
+  merge_plan_describe "$REPO" "$PLAN"
+  say ""
+  say "  The runner will do exactly these steps, in this order, when this entry's"
+  say "  review is clean. It merges into each repository's base with no --admin,"
+  say "  and stops at any red check, failed deploy, conflict, or pause."
+  say "  Editing the plan afterwards voids this approval."
+  say ""
+  printf 'type the entry name (%s) to approve it, anything else to cancel: ' "$ENTRY"
+  IFS= read -r ANSWER </dev/tty || ANSWER=""
+  if [ "$ANSWER" != "$ENTRY" ]; then
+    say ""; warn "not approved; nothing recorded"; exit 2
+  fi
+  roadmap_entry_set "$ST" "$ENTRY" "$(jq -n --arg h "$(merge_plan_hash "$PLAN")" --arg t "$(now_iso)" \
+    '{merge_plan_sha256:$h, merge_plan_approved_at:$t, merge_plan_pauses:[]}')"
+  ok "approved: the next spec-roadmap run will carry out this plan for $ENTRY"
+  exit 0
+fi
 
 if [ "$CMD" = show ]; then
   say ""
@@ -425,6 +481,14 @@ if [ "$CMD" = show ]; then
     esac
     printf '  %s %-2s %-26s %-15s %s\n' "$mark" "$i" "$slug" "$status" "$title"
     [ "$status" = awaiting_merge ] && dim "        $how"
+    _plan=$(merge_plan_get "$RM" "$slug")
+    if [ -n "$_plan" ] && [ "$status" != "done" ]; then
+      if [ "$(roadmap_entry_get "$ST" "$slug" merge_plan_sha256 "")" = "$(merge_plan_hash "$_plan")" ]; then
+        dim "        merge plan: $(jq -r length <<<"$_plan") step(s), approved"
+      else
+        dim "        merge plan: $(jq -r length <<<"$_plan") step(s), NOT approved (spec-roadmap approve-merge-plan $slug)"
+      fi
+    fi
     [ "$status" = blocked ] && dim "        $(roadmap_entry_get "$ST" "$slug" note "")"
   done < <(jq -r '.entries[] | [.slug, .title // ""] | @tsv' "$RM")
   say ""
