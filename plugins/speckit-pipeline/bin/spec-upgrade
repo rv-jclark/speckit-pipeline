@@ -329,7 +329,9 @@ if [ "$CHECK" -eq 1 ]; then
   exit 2
 fi
 
-if [ "$N_DIFF" -eq 0 ] && [ "$N_NEW" -eq 0 ] && [ "$N_RET" -eq 0 ]; then
+# Retired files are work only under --prune; without it they are left in place,
+# so a project that has them is already as upgraded as it will get.
+if [ "$N_DIFF" -eq 0 ] && [ "$N_NEW" -eq 0 ] && { [ "$N_RET" -eq 0 ] || [ "$PRUNE" -eq 0 ]; }; then
   ok "nothing to do — already identical to the vendored $TARGET_VERSION"
   exit 0
 fi

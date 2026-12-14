@@ -3,8 +3,11 @@ name: speckit-git-validate
 description: Validate current branch follows feature branch naming conventions
 compatibility: Requires spec-kit project structure with .specify/ directory
 metadata:
-  author: github-spec-kit
+  author: spec-kit-core
   source: git:commands/speckit.git.validate.md
+  version: 1.0.11
+user-invocable: true
+disable-model-invocation: false
 ---
 
 # Validate Feature Branch

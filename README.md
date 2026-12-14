@@ -534,10 +534,10 @@ different facts and only the first decides whether the pipeline can drive a
 project at all:
 
 ```
-  · agents          0.7.3    skills:14    259    → 0.16.5
-  · ganttlet-web    0.11.3   skills:11    0      → 0.16.5
+  · agents          0.7.3    skills:14    259    → 1.5.0
+  · ganttlet-web    0.11.3   skills:11    0      → 1.5.0
   · some-old-repo   unknown  commands:9   9      pre-skills — spec-run cannot drive it
-  ✓ fresh-project   0.16.5   skills:16    0
+  ✓ fresh-project   1.5.0    skills:17    0
 ```
 
 Exit 2 when anything is behind, so it can gate CI. Read-only.
@@ -1461,18 +1461,18 @@ against main; refreshing is a real piece of work with real regression risk.
 
 ### Which spec-kit versions this works with
 
-The vendored copy is **spec-kit v0.16.5** (current upstream) with the `git` and
+The vendored copy is **spec-kit v1.5.0** (current upstream) with the `git` and
 `agent-context` extensions, so `spec-bootstrap` gives you branch-per-feature and a
 maintained `CLAUDE.md`. It also runs against whatever a project already has,
 because the required skills are **read from the project** rather than assumed:
 
-| | 0.7.x | 0.11.x – 0.16.x |
-|---|---|---|
-| a feature is | a git **branch** | a **directory**; a branch only if the `git` extension is installed |
-| `git-*` skills | in core | moved to the opt-in `git` extension |
-| agent context file | `update-agent-context.sh` in core, 25 files hardcoded | the opt-in `agent-context` extension, declared as data |
-| `spec-run` | ✅ validated live | ✅ validated live on 0.16.5 |
-| `spec-roadmap` | ✅ validated through a squash merge | ✅ **with** the `git` extension; without it there are no per-entry branches to review |
+| | 0.7.x | 0.11.x – 0.16.x | 1.x |
+|---|---|---|---|
+| a feature is | a git **branch** | a **directory**; a branch only if the `git` extension is installed | as 0.16.x |
+| `git-*` skills | in core | moved to the opt-in `git` extension | as 0.16.x |
+| agent context file | `update-agent-context.sh` in core, 25 files hardcoded | the opt-in `agent-context` extension, declared as data | as 0.16.x |
+| `spec-run` | ✅ validated live | ✅ validated live on 0.16.5 | ⚠️ suite green and the phase scripts smoke-tested on 1.5.0; **not yet run live** |
+| `spec-roadmap` | ✅ validated through a squash merge | ✅ **with** the `git` extension; without it there are no per-entry branches to review | as 0.16.x, not yet run live |
 
 ⚠️ **`spec-roadmap` needs a branch per entry.** That is what makes each entry its
 own pull request, which is the whole point of the merge gate. Post-0.7.x that
@@ -1503,7 +1503,7 @@ reports success over a directory the rest of the pipeline cannot find.
 ## Tests
 
 ```bash
-./tests/run.sh          # shellcheck + 887 fixture assertions
+./tests/run.sh          # shellcheck + 889 fixture assertions
 ```
 
 **The suite is hermetic.** A stub runner shadows the real `claude` for the whole
@@ -1671,7 +1671,7 @@ the one thing it exists to measure.
 ## Tests, and what they cost to run
 
 ```bash
-./tests/run.sh          # shellcheck + 887 assertions, ~3.5 minutes
+./tests/run.sh          # shellcheck + 889 assertions, ~3.5 minutes
 ```
 
 Hermetic: a stub runner shadows the real `claude` for the whole run, so nothing

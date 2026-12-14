@@ -6,11 +6,21 @@ repository needs one `spec-bootstrap` and no separate spec-kit installation.
 | | |
 |---|---|
 | Upstream | [github/spec-kit](https://github.com/github/spec-kit) |
-| Pinned version | **v0.16.5** (2026-08-19), recorded as `metadata.speckit_version` |
+| Pinned version | **v1.5.0** (2026-12-09), recorded as `metadata.speckit_version` |
 | Integration | `claude` |
 | Extensions | `git`, `agent-context` |
 | Produced by | `specify init --here --integration claude` then `specify extension add git` and `specify extension add agent-context`, at that tag |
-| Vendored | 2026-08-21 |
+| Vendored | 2026-12-14 |
+
+**Not everything here is upstream's.** Two skills are written here, and five
+upstream files carry local changes (listed under *Local patches* below). A
+refresh that copies a new render over this directory loses all of them.
+
+| Skill | Origin |
+|---|---|
+| `speckit-review`, `speckit-remediate` | **written here**; upstream has no equivalent |
+| `speckit-plan`, `speckit-tasks`, `speckit-implement` | upstream, **plus local rules** (anti-swirl, live-verification phase, PR recording) |
+| every other `speckit-*` | upstream, unchanged |
 
 ## Why those two extensions
 
@@ -33,8 +43,8 @@ Together they reproduce the behaviour set 0.7.x had in core, on current upstream
 
 | Path | What it is |
 |---|---|
-| `claude-skills/speckit-*` | the 16 skills: the phase skills, the five `git-*`, and `agent-context-update` |
-| `specify/scripts/bash/` | `create-new-feature.sh`, `check-prerequisites.sh`, `setup-plan.sh`, `setup-tasks.sh`, `resolve-template.sh`, `common.sh` |
+| `claude-skills/speckit-*` | the 17 skills: upstream's 15 (the phase skills, the five `git-*`, and `agent-context-update`) and the two written here |
+| `specify/scripts/bash/` | `create-new-feature.sh`, `check-prerequisites.sh`, `setup-plan.sh`, `setup-tasks.sh`, `resolve-template.sh`, `common.sh`, and `markdown_sections.py` (1.x, used by template section resolution) |
 | `specify/templates/` | spec, plan, tasks, checklist and constitution templates, **pristine upstream** |
 | `specify/extensions/` | `git` and `agent-context`, with their hook commands and scripts |
 | `specify/extensions.yml` | hook registrations, as the extensions installed them |
@@ -73,14 +83,35 @@ could not help. The suite now bootstraps a fresh repository and requires it to p
 preflight, and separately asserts that every command `extensions.yml` hooks has a
 vendored skill.
 
+**0.16.5 → 1.5.0 (2026-12-14).** Done as a three-way merge rather than a copy:
+render both tags fresh, then `git merge-file <ours> <0.16.5 render> <1.5.0 render>`
+for every file we patch. All but one merged cleanly; `common.sh` conflicted
+where upstream rewrote the line our `mktemp` patch sits on. What it brought:
+
+- the branch script can no longer hang on a git credential prompt
+  (`GIT_TERMINAL_PROMPT=0`), which in a phase has nobody to answer it;
+- `setup-plan.sh` refuses an empty plan template instead of writing an empty
+  `plan.md`, and fills `[DATE]`;
+- branch-name generation fixed for macOS `sed`; an unreadable `extensions.yml`
+  is reported, not silently skipped (skipping it also skipped the branch hook);
+- stricter analyze, converge and tasks skills.
+
+It also **retired `speckit-taskstoissues`**, which upstream removed from core
+in 1.3.0. Nothing in the pipeline invokes it. `spec-upgrade` lists it as retired
+and leaves an existing project's copy in place unless asked to `--prune`. The
+registry gained the `agent-context` entry that the 0.16.5 copy was missing.
+
 ## Local patches
 
-The vendored files are upstream's, with TWO deliberate changes. Re-apply both after
-any refresh; `tests/run.sh` fails until you do.
+Apart from the two skills written here, the vendored files are upstream's with
+the deliberate changes below. Re-apply them after any refresh, by three-way merge
+(see the 1.5.0 entry above); `tests/run.sh` fails until you do.
 
 - **Every `mktemp` is rooted in `$TMPDIR`** (#20): `mktemp "${TMPDIR:-/tmp}/speckit.XXXXXX"`
-  rather than a bare `mktemp`, in `scripts/bash/common.sh` (two places) and
-  `extensions/agent-context/scripts/bash/update-agent-context.sh`. On macOS, bare
+  rather than a bare `mktemp`, in `scripts/bash/common.sh` (two places),
+  `scripts/bash/setup-plan.sh` (new in 1.x) and
+  `extensions/agent-context/scripts/bash/update-agent-context.sh`. Upstream adds
+  new calls, so after a refresh grep the bash scripts for any bare `mktemp`. On macOS, bare
   `mktemp` ignores `TMPDIR` and writes under `/var/folders/…/T`, which Claude
   Code's sandbox denies. `setup-plan.sh` then failed inside the plan phase with
   "mkstemp failed … Operation not permitted", and some plan phases stopped at
@@ -98,6 +129,10 @@ any refresh; `tests/run.sh` fails until you do.
   against. `lib/verify.sh` reads the plan section, so a refresh that drops it
   silently turns the review ledger check off — the suite's "anti-swirl rules"
   block pins every piece.
+- **Later skill rules**, in `speckit-tasks` and `speckit-implement`: human-owned
+  verification tasks and the final live-verification phase (tasks), and opening
+  a draft PR at the first commit and recording every PR in
+  `pull-requests.txt` (implement). The CI waiter and merge gate read that file.
 
 ## Refreshing again
 
@@ -107,9 +142,15 @@ uvx --native-tls --from git+https://github.com/github/spec-kit.git@vX.Y.Z \
   specify init --here --force --non-interactive --integration claude
 uvx --native-tls --from git+https://github.com/github/spec-kit.git@vX.Y.Z specify extension add git
 uvx --native-tls --from git+https://github.com/github/spec-kit.git@vX.Y.Z specify extension add agent-context
-# then copy .claude/skills/* -> assets/claude-skills/
-#            .specify/{scripts,templates,extensions,extensions.yml,workflows,integrations,init-options.json}
-#              -> assets/specify/   (never memory/constitution.md or feature.json)
+# Render the CURRENT pin the same way in a second directory. Then:
+#  - copy .claude/skills/* -> assets/claude-skills/, keeping speckit-review and
+#    speckit-remediate
+#  - copy .specify/{scripts,templates,extensions,extensions.yml,workflows,
+#    integrations,init-options.json,memory/.constitution-template.json}
+#    -> assets/specify/   (never memory/constitution.md, feature.json,
+#    integration.json or .gitignore)
+#  - for each locally patched file:
+#      git merge-file <our copy> <old-pin render> <new render>
 ```
 
 Then update `metadata.speckit_version`, run `./tests/run.sh`, and **do a live

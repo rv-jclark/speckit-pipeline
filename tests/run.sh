@@ -2631,7 +2631,8 @@ assert_contains "$(cat "$UP/.specify/feature.json")" "001-old" "nor the current-
 assert_eq "$(cat "$UP/specs/001-old/spec.md")" "my spec" "nor anything under specs/"
 
 # --- the version marker is UPDATED, not replaced and not pruned
-assert_eq "$(jq -r '.version' "$UP/.specify/integration.json")" "0.16.5" \
+assert_eq "$(jq -r '.version' "$UP/.specify/integration.json")" \
+  "$(jq -r '.metadata.speckit_version' "$PKG/.claude-plugin/plugin.json")" \
   "the recorded version is updated to the vendored one"
 assert_eq "$(jq -r '.integration' "$UP/.specify/integration.json")" "claude" \
   "while the rest of the record survives"
@@ -2644,6 +2645,15 @@ assert_eq "$rc" "0" "--check exits 0 once upgraded"
 assert_contains "$out" "no drift" "reporting no drift"
 out=$("$SPEC_UPGRADE" --repo "$UP" --yes 2>&1)
 assert_contains "$out" "nothing to do" "and a second upgrade is a no-op"
+# taskstoissues left spec-kit's core in 1.3.0, and mkold installs it: a retired
+# file. Left in place without --prune, and it must not make every later upgrade
+# look like it has work to do (it did, until the first refresh that retired one).
+assert_eq "$(cat "$UP/.claude/skills/speckit-taskstoissues/SKILL.md" 2>/dev/null | tail -1)" "old body" \
+  "a skill upstream retired is left in place without --prune"
+git -C "$UP" add -A >/dev/null 2>&1; git -C "$UP" commit -qm "upgrade" # git is the undo: it refuses over uncommitted scaffold
+out=$("$SPEC_UPGRADE" --repo "$UP" --yes --prune 2>&1); rc=$?
+assert_eq "$rc:$([ -e "$UP/.claude/skills/speckit-taskstoissues/SKILL.md" ] && echo kept || echo gone)" "0:gone" \
+  "and --prune removes it"
 
 # --- the upgraded scaffold must satisfy the pipeline it feeds
 out=$("$SPEC_RUN" --repo "$UP" --only specify --dry-run "probe" 2>&1); rc=$?
